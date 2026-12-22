@@ -4,7 +4,7 @@ import pandas as pd
 from collections.abc import Callable
 import os
 import numpy as np
-import utils
+from pathlib import Path
 import matplotlib.pyplot as plt
 
 '''
@@ -41,7 +41,7 @@ class IndexFactory:
     
     def __init__(self, price_csv_path, iwf_csv_path):
         """Initialize IndexFactory with data sources"""
-        self.ticker_list = utils.get_ticker_list()
+        # The cached inputs already define this historical experiment’s universe.
         self.price_df = pd.read_csv(price_csv_path)
         self.iwf_df = pd.read_csv(iwf_csv_path)
         # convert date 
@@ -306,11 +306,15 @@ def main():
 
     # ### then do some price impact analysis to get a signal
     # index_factory.predictRebalImpact()
-    PRICE_CSV_PATH = 'all_close_prices.csv'
-    IWF_CSV_PATH = 'iwf_data.csv'
+    home = Path(__file__).resolve().parents[2]
+    raw = home / 'data' / 'raw'
+    out = home / 'output' / 'xlf'
+    out.mkdir(parents=True, exist_ok=True)
+    PRICE_CSV_PATH = raw / 'all_close_prices.csv'
+    IWF_CSV_PATH = raw / 'iwf_data.csv'
     START_DATE = '2024-01-01'
     END_DATE = '2024-12-31'
-    OUTPUT_FILE = 'sp500_daily_weights_2024.csv'
+    OUTPUT_FILE = out / 'xlf_daily_weights_2024.csv'
     REBALANCING_SCHEDULE = [
         {'reference': '2023-12-06', 'effective': '2023-12-15'},
         {'reference': '2024-03-06', 'effective': '2024-03-15'},
@@ -330,7 +334,7 @@ def main():
     full_weights_df.to_csv(OUTPUT_FILE, index=False)
     # save rebalancing weights only
     rebalancing_weights_df = full_weights_df[full_weights_df['is_rebalancing'] == True].copy()
-    REBALANCING_OUTPUT_FILE = 'sp500_rebalancing_weights_2024.csv'
+    REBALANCING_OUTPUT_FILE = out / 'xlf_rebalancing_weights_2024.csv'
     rebalancing_weights_df.to_csv(REBALANCING_OUTPUT_FILE, index=False)
 
     # check: top 10 companies by average weight

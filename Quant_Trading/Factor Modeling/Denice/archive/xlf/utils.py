@@ -3,6 +3,8 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 import os
+from pathlib import Path
+RAW = Path(__file__).resolve().parents[2] / 'data' / 'raw'
 import yfinance as yf
 
 
@@ -31,15 +33,15 @@ def getSPXConstituents(start_yr=""):
 
 def get_ticker_list():
     """Get and cache financial sector tickers from S&P 500"""
-    if os.path.exists('ticker_list.csv'):
-        df = pd.read_csv('ticker_list.csv')
+    if os.path.exists(RAW / 'ticker_list.csv'):
+        df = pd.read_csv(RAW / 'ticker_list.csv')
         return df['ticker'].tolist()
     
     curr, old = getSPXConstituents()
     df = curr[curr["GICS Sector"] == "Financials"]
 
     ticker_df = pd.DataFrame({'ticker': df["Symbol"].tolist()})
-    ticker_df.to_csv('ticker_list.csv', index=False)
+    ticker_df.to_csv(RAW / 'ticker_list.csv', index=False)
     
     return ticker_df['ticker'].tolist()
 
@@ -139,7 +141,7 @@ def test():
     print(ticker_list)
 
     # df_iwf = getIWF(ticker_list, '2023-01-01', '2025-07-01')
-    df_iwf = pd.read_csv("iwf_data.csv")
+    df_iwf = pd.read_csv(RAW / "iwf_data.csv")
     print(df_iwf)
 
 
