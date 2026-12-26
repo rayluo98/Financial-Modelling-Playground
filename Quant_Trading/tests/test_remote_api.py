@@ -46,7 +46,38 @@ class TestRemoteAPI(unittest.TestCase):
             )
             lake.write_etf_constituents(
                 pd.DataFrame(
-                    [{"composite_ticker": "SPY", "effective_date": "2026-01-02", "constituent_ticker": "AAPL", "weight": 0.072}]
+                    [
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-01-02",
+                            "constituent_ticker": "AAPL",
+                            "security_type": "Common Stock",
+                            "weight": 0.072,
+                        },
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-01-02",
+                            "constituent_ticker": None,
+                            "constituent_name": "US DOLLAR",
+                            "us_code": "999USDZ92",
+                            "security_type": "Currency",
+                            "weight": 0.0026,
+                        },
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-01-03",
+                            "constituent_ticker": "AAPL",
+                            "security_type": "Common Stock",
+                            "weight": 0.073,
+                        },
+                        {
+                            "composite_ticker": "QQQ",
+                            "effective_date": "2026-01-02",
+                            "constituent_ticker": "MSFT",
+                            "security_type": "Common Stock",
+                            "weight": 0.088,
+                        },
+                    ]
                 )
             )
             lake.write_etf_nav_flows(
@@ -127,6 +158,30 @@ class TestRemoteAPI(unittest.TestCase):
             for fmt in ("arrow", "parquet"):
                 self.assertEqual(len(admin.read_bars(["AAPL", "MSFT"], timespan="minute", adjusted=True, fmt=fmt)), 4)
                 self.assertEqual(len(admin.read_etf_constituents("SPY", fmt=fmt)), 1)
+                multi_c = admin.read_etf_constituents(
+                    composite_tickers=["SPY", "QQQ"],
+                    start="2026-01-02",
+                    end="2026-01-03",
+                    constituent_tickers=["AAPL", "MSFT"],
+                    fmt=fmt,
+                )
+                self.assertEqual(len(multi_c), 3)
+                w = admin.read_etf_weights(
+                    ["SPY", "QQQ"],
+                    start="2026-01-02",
+                    end="2026-01-03",
+                    fmt=fmt,
+                )
+                self.assertAlmostEqual(w.loc[("SPY", "2026-01-03"), "AAPL"], 0.073)
+                self.assertAlmostEqual(w.loc[("QQQ", "2026-01-02"), "MSFT"], 0.088)
+                w_all = admin.read_etf_weights(
+                    "SPY",
+                    effective_date="2026-01-02",
+                    include_non_equity=True,
+                    fmt=fmt,
+                )
+                self.assertIn("USCODE:999USDZ92", w_all.columns)
+                self.assertAlmostEqual(w_all.loc[("SPY", "2026-01-02"), "USCODE:999USDZ92"], 0.0026)
                 self.assertEqual(len(admin.read_etf_nav_flows("SPY", fmt=fmt)), 1)
                 self.assertEqual(len(admin.read_shares_outstanding(["AAPL"], fmt=fmt)), 1)
                 self.assertEqual(len(admin.read_econ_calendar(["US"], fmt=fmt)), 1)

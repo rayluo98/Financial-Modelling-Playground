@@ -23,12 +23,14 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.feather as pa_feather
+
+from ReferentialData.dataStore import pivot_etf_weights
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,70 @@ def resolve_lake_root(root_dir: Optional[str | Path] = None) -> Path:
         if env_root:
             return Path(env_root) / "datalake"
     return DEFAULT_LOCAL_LAKE_PATH
+
+
+_NULL_STRINGS = frozenset({"", "NAN", "NONE", "<NA>"})
+
+
+def _normalize_nullable_upper(series: pd.Series) -> pd.Series:
+    """Normalize a string series to stripped uppercase while preserving nulls."""
+    norm = series.astype("string").str.strip().str.upper()
+    return norm.mask(norm.isin(_NULL_STRINGS), pd.NA)
+
+
+def _ensure_constituent_key(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize nullable ``constituent_ticker`` and derive a non-null ``constituent_key``."""
+    work = df.copy()
+    ticker_norm = _normalize_nullable_upper(work["constituent_ticker"])
+    work["constituent_ticker"] = ticker_norm
+
+    key = ticker_norm.copy()
+    for col, prefix in (
+        ("us_code", "USCODE:"),
+        ("isin", "ISIN:"),
+        ("figi", "FIGI:"),
+        ("constituent_name", "NAME:"),
+    ):
+        if col in work.columns:
+            vals = _normalize_nullable_upper(work[col])
+            prefixed = vals.map(lambda v, p=prefix: f"{p}{v}" if pd.notna(v) else pd.NA).astype("string")
+            key = key.fillna(prefixed)
+
+    # Preserve any existing non-null constituent_key before falling back to row position.
+    if "constituent_key" in work.columns:
+        existing = _normalize_nullable_upper(work["constituent_key"])
+        key = key.fillna(existing)
+
+    missing_mask = key.isna()
+    if missing_mask.any():
+        fallback = pd.Series(
+            [f"ROW:{pos}" for pos in range(len(work))],
+            index=work.index,
+            dtype="string",
+        )
+        key = key.fillna(fallback)
+
+    work["constituent_key"] = key.astype("string")
+    return work
+
+
+def _normalize_etf_list(
+    composite_ticker: Optional[str | Iterable[str]] = None,
+    composite_tickers: Optional[Iterable[str]] = None,
+) -> list[str]:
+    """Combine single or list ETF selectors into a sorted unique uppercase list."""
+    items: list[str] = []
+    if composite_ticker is not None:
+        if isinstance(composite_ticker, str):
+            items.append(composite_ticker)
+        else:
+            items.extend(composite_ticker)
+    if composite_tickers is not None:
+        if isinstance(composite_tickers, str):
+            items.append(composite_tickers)
+        else:
+            items.extend(composite_tickers)
+    return sorted({s.strip().upper() for s in items if s and str(s).strip()})
 
 
 class DataLake:
@@ -97,6 +163,7 @@ class DataLake:
         new_df: pd.DataFrame,
         dedup_keys: list[str],
         sort_cols: list[str],
+        pre_dedup_fn: Optional[Callable[[pd.DataFrame], pd.DataFrame]] = None,
     ) -> Path:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         if target_path.is_file():
@@ -104,6 +171,9 @@ class DataLake:
             combined = pd.concat([existing_df, new_df], ignore_index=True)
         else:
             combined = new_df.copy()
+
+        if pre_dedup_fn is not None:
+            combined = pre_dedup_fn(combined)
 
         combined = combined.drop_duplicates(subset=dedup_keys, keep="last")
         valid_sort_cols = [c for c in sort_cols if c in combined.columns]
@@ -179,8 +249,8 @@ class DataLake:
             raise ValueError(f"write_etf_constituents missing required column(s): {missing}")
 
         work = df.copy()
-        work["composite_ticker"] = work["composite_ticker"].astype(str).str.upper()
-        work["constituent_ticker"] = work["constituent_ticker"].astype(str).str.upper()
+        work["composite_ticker"] = work["composite_ticker"].astype(str).str.strip().str.upper()
+        work = _ensure_constituent_key(work)
         eff_dt = pd.to_datetime(work["effective_date"])
         work["effective_date"] = eff_dt.dt.strftime("%Y-%m-%d")
         work["_year"] = eff_dt.dt.year
@@ -199,8 +269,9 @@ class DataLake:
                 self._write_partition(
                     part_path,
                     payload,
-                    ["composite_ticker", "effective_date", "constituent_ticker"],
-                    ["effective_date", "constituent_ticker"],
+                    ["composite_ticker", "effective_date", "constituent_key"],
+                    ["effective_date", "constituent_key"],
+                    pre_dedup_fn=_ensure_constituent_key,
                 )
             )
         return written
@@ -444,30 +515,107 @@ class DataLake:
 
     def read_etf_constituents(
         self,
-        composite_ticker: str,
+        composite_ticker: Optional[str | list[str]] = None,
         effective_date: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        constituent_tickers: Optional[list[str]] = None,
+        composite_tickers: Optional[list[str]] = None,
     ) -> pd.DataFrame:
-        """Read ETF constituents for a specific date or the latest available date."""
-        etf = composite_ticker.upper()
-        etf_dir = self.root / "etf_constituents" / f"composite_ticker={etf}"
-        files = sorted(etf_dir.rglob("*.parquet")) if etf_dir.is_dir() else []
+        """Read ETF constituents across one, many, or all ETFs with optional date/symbol filters."""
+        etfs = _normalize_etf_list(composite_ticker, composite_tickers)
+        base_dir = self.root / "etf_constituents"
+        if not base_dir.is_dir():
+            return pd.DataFrame()
+
+        if etfs:
+            files: list[Path] = []
+            for etf in etfs:
+                etf_dir = base_dir / f"composite_ticker={etf}"
+                if etf_dir.is_dir():
+                    files.extend(etf_dir.rglob("*.parquet"))
+            files = sorted(files)
+        else:
+            files = sorted(base_dir.rglob("*.parquet"))
+
         if not files:
             return pd.DataFrame()
 
         file_list = self._sql_file_list(files)
-        if effective_date is not None:
-            sql = (
-                f"SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true) "
-                "WHERE effective_date = ? ORDER BY constituent_ticker"
-            )
-            return self.connection.execute(sql, [effective_date]).df()
+        sym_list = [s.strip().upper() for s in constituent_tickers if s and str(s).strip()] if constituent_tickers else []
 
+        if effective_date is None and start is None and end is None:
+            sym_clauses = ["1=1"]
+            params: list[Any] = []
+            if sym_list:
+                placeholders = ", ".join(["?"] * len(sym_list))
+                sym_clauses.append(f"s.constituent_ticker IN ({placeholders})")
+                params.extend(sym_list)
+            where_sql = " AND ".join(sym_clauses)
+            sql = (
+                f"WITH src AS (SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true)), "
+                "latest AS (SELECT composite_ticker, MAX(effective_date) AS max_dt FROM src GROUP BY composite_ticker) "
+                "SELECT s.* FROM src s JOIN latest l "
+                "ON s.composite_ticker = l.composite_ticker AND s.effective_date = l.max_dt "
+                f"WHERE {where_sql} "
+                "ORDER BY s.composite_ticker, s.effective_date, s.constituent_ticker NULLS LAST"
+            )
+            return self.connection.execute(sql, params).df()
+
+        clauses = ["1=1"]
+        params = []
+        if effective_date is not None:
+            clauses.append("effective_date = ?")
+            params.append(effective_date)
+        if start is not None:
+            clauses.append("effective_date >= ?")
+            params.append(start)
+        if end is not None:
+            clauses.append("effective_date <= ?")
+            params.append(end)
+        if sym_list:
+            placeholders = ", ".join(["?"] * len(sym_list))
+            clauses.append(f"constituent_ticker IN ({placeholders})")
+            params.extend(sym_list)
+
+        where_sql = " AND ".join(clauses)
         sql = (
-            f"WITH src AS (SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true)) "
-            "SELECT * FROM src WHERE effective_date = (SELECT MAX(effective_date) FROM src) "
-            "ORDER BY constituent_ticker"
+            f"SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true) "
+            f"WHERE {where_sql} "
+            "ORDER BY composite_ticker, effective_date, constituent_ticker NULLS LAST"
         )
-        return self.connection.execute(sql).df()
+        return self.connection.execute(sql, params).df()
+
+    def read_etf_weights(
+        self,
+        composite_tickers: Optional[str | list[str]] = None,
+        effective_date: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        symbols: Optional[list[str]] = None,
+        value_col: str = "weight",
+        include_non_equity: bool = False,
+        fill_value: Optional[float] = None,
+    ) -> pd.DataFrame:
+        """Read ETF holdings pivoted into an ``((composite_ticker, effective_date), symbol)`` table."""
+        df = self.read_etf_constituents(
+            composite_ticker=composite_tickers,
+            effective_date=effective_date,
+            start=start,
+            end=end,
+            constituent_tickers=symbols if (symbols and not include_non_equity) else None,
+        )
+        pivoted = pivot_etf_weights(
+            df,
+            value_col=value_col,
+            include_non_equity=include_non_equity,
+            fill_value=fill_value,
+        )
+        if symbols and include_non_equity and not pivoted.empty:
+            wanted = [s.strip().upper() for s in symbols if s.strip().upper() in pivoted.columns]
+            pivoted = pivoted.loc[:, wanted]
+            pivoted.columns.name = "symbol"
+        return pivoted
 
     def read_etf_nav_flows(
         self,

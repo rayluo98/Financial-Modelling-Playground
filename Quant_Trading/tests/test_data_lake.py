@@ -259,6 +259,149 @@ class TestDataLake(unittest.TestCase):
                     )
                     self.assertTrue(replay_df["ts"].is_monotonic_increasing)
 
+    def test_etf_constituents_key_hygiene_and_legacy_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Simulate a pre-existing legacy Parquet partition written without constituent_key
+            legacy_part = (
+                Path(tmpdir)
+                / "etf_constituents"
+                / "composite_ticker=SPY"
+                / "year=2026"
+                / "part.parquet"
+            )
+            legacy_part.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(
+                [
+                    {
+                        "composite_ticker": "SPY",
+                        "effective_date": "2026-12-23",
+                        "constituent_ticker": "AAPL",
+                        "weight": 0.070,
+                        "us_code": "037833100",
+                    }
+                ]
+            ).to_parquet(legacy_part, index=False)
+
+            with DataLake(tmpdir) as lake:
+                batch = pd.DataFrame(
+                    [
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-12-23",
+                            "constituent_ticker": "aapl",
+                            "constituent_name": "APPLE INC",
+                            "us_code": "037833100",
+                            "asset_class": "Equity",
+                            "security_type": "Common Stock",
+                            "weight": 0.072,
+                        },
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-12-23",
+                            "constituent_ticker": None,
+                            "constituent_name": "US DOLLAR",
+                            "us_code": "999USDZ92",
+                            "asset_class": None,
+                            "security_type": "Currency",
+                            "weight": 0.0026,
+                        },
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-12-23",
+                            "constituent_ticker": float("nan"),
+                            "constituent_name": "EUR CASH",
+                            "us_code": "999EURZ92",
+                            "asset_class": None,
+                            "security_type": "Currency",
+                            "weight": 0.0010,
+                        },
+                    ]
+                )
+                lake.write_etf_constituents(batch)
+                # Re-write exact batch to verify idempotent deduplication
+                lake.write_etf_constituents(batch)
+
+                out = lake.read_etf_constituents("SPY", effective_date="2026-12-23")
+                self.assertEqual(len(out), 3)
+                self.assertEqual(set(out["constituent_key"]), {"AAPL", "USCODE:999USDZ92", "USCODE:999EURZ92"})
+                # Legacy AAPL row updated to 0.072
+                aapl_row = out[out["constituent_ticker"] == "AAPL"].iloc[0]
+                self.assertAlmostEqual(aapl_row["weight"], 0.072)
+                # Null tickers remain truly null (never literal "NAN")
+                cash_rows = out[out["constituent_key"].str.startswith("USCODE:")]
+                self.assertEqual(len(cash_rows), 2)
+                self.assertTrue(cash_rows["constituent_ticker"].isna().all())
+
+    def test_etf_multi_reads_and_weight_table_lookups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with DataLake(tmpdir) as lake:
+                # Empty weight table preserves MultiIndex and symbol column name
+                empty_w = lake.read_etf_weights(["SPY"])
+                self.assertTrue(empty_w.empty)
+                self.assertEqual(list(empty_w.index.names), ["composite_ticker", "effective_date"])
+                self.assertEqual(empty_w.columns.name, "symbol")
+
+                df = pd.DataFrame(
+                    [
+                        # SPY 2026-12-22
+                        {"composite_ticker": "SPY", "effective_date": "2026-12-22", "constituent_ticker": "AAPL", "asset_class": "Equity", "security_type": "Common Stock", "weight": 0.070},
+                        # SPY 2026-12-23 (latest for SPY) incl. REIT, null-meta equity, and Currency row
+                        {"composite_ticker": "SPY", "effective_date": "2026-12-23", "constituent_ticker": "AAPL", "asset_class": "Equity", "security_type": "Common Stock", "weight": 0.072},
+                        {"composite_ticker": "SPY", "effective_date": "2026-12-23", "constituent_ticker": "PLD", "asset_class": "Real Estate", "security_type": "REIT", "weight": 0.0020},
+                        {"composite_ticker": "SPY", "effective_date": "2026-12-23", "constituent_ticker": "SYY", "asset_class": None, "security_type": None, "weight": 0.0006},
+                        {"composite_ticker": "SPY", "effective_date": "2026-12-23", "constituent_ticker": None, "constituent_name": "US DOLLAR", "us_code": "999USDZ92", "asset_class": None, "security_type": "Currency", "weight": 0.0026},
+                        # QQQ 2026-12-22 (latest for QQQ — earlier than SPY's latest)
+                        {"composite_ticker": "QQQ", "effective_date": "2026-12-22", "constituent_ticker": "AAPL", "asset_class": "Equity", "security_type": "Common Stock", "weight": 0.090},
+                        {"composite_ticker": "QQQ", "effective_date": "2026-12-22", "constituent_ticker": "MSFT", "asset_class": "Equity", "security_type": "Common Stock", "weight": 0.085},
+                    ]
+                )
+                lake.write_etf_constituents(df)
+
+                # Latest per ETF across multiple ETFs + symbol filter applied after MAX(effective_date)
+                latest_multi = lake.read_etf_constituents(
+                    composite_tickers=["SPY", "QQQ"],
+                    constituent_tickers=["AAPL"],
+                )
+                self.assertEqual(len(latest_multi), 2)
+                pairs = set(zip(latest_multi["composite_ticker"], latest_multi["effective_date"]))
+                self.assertEqual(pairs, {("SPY", "2026-12-23"), ("QQQ", "2026-12-22")})
+
+                # Date range read
+                ranged = lake.read_etf_constituents(
+                    composite_ticker="SPY",
+                    start="2026-12-22",
+                    end="2026-12-23",
+                    constituent_tickers=["AAPL"],
+                )
+                self.assertEqual(ranged["effective_date"].tolist(), ["2026-12-22", "2026-12-23"])
+
+                # Weight matrix default excludes Currency/null-ticker but retains REIT & null-metadata equity
+                w = lake.read_etf_weights(["SPY", "QQQ"], start="2026-12-22", end="2026-12-23", fill_value=0.0)
+                self.assertEqual(list(w.index.names), ["composite_ticker", "effective_date"])
+                self.assertEqual(w.columns.name, "symbol")
+                self.assertAlmostEqual(w.loc[("SPY", "2026-12-23"), "AAPL"], 0.072)
+                self.assertAlmostEqual(w.loc[("SPY", "2026-12-23"), "PLD"], 0.0020)
+                self.assertAlmostEqual(w.loc[("SPY", "2026-12-23"), "SYY"], 0.0006)
+                self.assertAlmostEqual(w.loc[("QQQ", "2026-12-22"), "MSFT"], 0.085)
+                self.assertNotIn("USCODE:999USDZ92", w.columns)
+                self.assertEqual(w.loc[("SPY", "2026-12-23")]["MSFT"], 0.0)
+                self.assertEqual(w.loc["SPY"].shape, (2, 4))
+
+                # include_non_equity=True retains cash line under constituent_key
+                w_all = lake.read_etf_weights("SPY", effective_date="2026-12-23", include_non_equity=True)
+                self.assertIn("USCODE:999USDZ92", w_all.columns)
+                self.assertAlmostEqual(w_all.loc[("SPY", "2026-12-23"), "USCODE:999USDZ92"], 0.0026)
+
+                # symbols filter with include_non_equity=True
+                w_sub = lake.read_etf_weights(
+                    "SPY",
+                    effective_date="2026-12-23",
+                    symbols=["AAPL", "USCODE:999USDZ92"],
+                    include_non_equity=True,
+                )
+                self.assertEqual(list(w_sub.columns), ["AAPL", "USCODE:999USDZ92"])
+                self.assertEqual(w_sub.columns.name, "symbol")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,7 @@ class TestMassiveETFGlobal(unittest.TestCase):
                         "weight": 0.0721,
                         "shares_held": 170000000.0,
                         "market_value": 40000000000.0,
+                        "constituent_rank": 1,
                         "isin": "US0378331005",
                     }
                 ],
@@ -100,8 +101,13 @@ class TestMassiveETFGlobal(unittest.TestCase):
             for col in CONSTITUENT_COLUMNS:
                 self.assertIn(col, df.columns)
             self.assertEqual(df["constituent_ticker"].tolist(), ["AAPL", "MSFT"])
+            self.assertEqual(df.loc[0, "constituent_rank"], 1)
             self.assertAlmostEqual(df["weight"].sum(), 0.1406, places=4)
             self.assertEqual(self.session.get.call_count, 2)
+
+            # Verify default sort matches live Massive ETF Global API constraint
+            first_call_args = self.session.get.call_args_list[0]
+            self.assertEqual(first_call_args.kwargs["params"]["sort"], "processed_date.desc")
 
             # Second call with cache_dir must read from Parquet cache (no HTTP call)
             cached_path = Path(tmpdir) / "etf_constituents" / "SPY" / "SPY_2026-12-19.parquet"
@@ -140,6 +146,7 @@ class TestMassiveETFGlobal(unittest.TestCase):
             },
         )
         df = self.api.get_etf_fund_flows_nav("SPY", effective_date_gte="2026-12-01")
+        self.assertEqual(self.session.get.call_args.kwargs["params"]["sort"], "processed_date.desc")
         self.assertEqual(len(df), 1)
         for col in FUND_FLOWS_COLUMNS:
             self.assertIn(col, df.columns)
@@ -181,6 +188,14 @@ class TestMassiveETFGlobal(unittest.TestCase):
         with self.assertRaises(MassiveEntitlementError) as ctx2:
             self.api.get_etf_fund_flows_nav("SPY")
         self.assertIn("ETF Global Fund Flows", str(ctx2.exception))
+
+        self.session.get.return_value = _make_mock_response(
+            404,
+            {"status": "ERROR", "error": "Unknown API Key"},
+        )
+        with self.assertRaises(MassiveEntitlementError) as ctx3:
+            self.api.get_etf_profile("SPY")
+        self.assertIn("Unknown API Key", str(ctx3.exception))
 
     def test_save_parquet_writes_real_parquet(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -152,18 +152,29 @@ def create_app(
 
     @app.get("/v1/etf-constituents")
     def get_etf_constituents(
-        composite_ticker: str = Query(..., description="ETF ticker symbol"),
-        effective_date: Optional[str] = Query(default=None, description="YYYY-MM-DD (defaults to latest)"),
+        composite_ticker: Optional[str] = Query(default=None, description="Single ETF ticker symbol"),
+        composite_tickers: Optional[str] = Query(default=None, description="Comma-separated ETF ticker list"),
+        effective_date: Optional[str] = Query(default=None, description="YYYY-MM-DD (defaults to latest per ETF)"),
+        start: Optional[str] = Query(default=None, description="Inclusive start effective_date"),
+        end: Optional[str] = Query(default=None, description="Inclusive end effective_date"),
+        constituent_tickers: Optional[str] = Query(default=None, description="Comma-separated constituent ticker filter"),
         format: str = Query(default="arrow", description="Output format: arrow or parquet"),
         policy: dict[str, Any] = Depends(authenticate),
     ) -> Response:
         user = authorize_dataset(policy, "etf_constituents")
+        etf_list = _split_csv_param(composite_tickers)
+        sym_list = _split_csv_param(constituent_tickers)
         with DataLake(resolved_root) as lake:
             df = lake.read_etf_constituents(
                 composite_ticker=composite_ticker,
+                composite_tickers=etf_list,
                 effective_date=effective_date,
+                start=start,
+                end=end,
+                constituent_tickers=sym_list,
             )
-        logger.info("user=%s dataset=etf_constituents etf=%s rows=%d", user, composite_ticker.upper(), len(df))
+        etf_label = composite_ticker.upper() if composite_ticker else (",".join(etf_list) if etf_list else "*")
+        logger.info("user=%s dataset=etf_constituents etf=%s rows=%d", user, etf_label, len(df))
         return _serialize_df(df, format)
 
     @app.get("/v1/etf-nav-flows")

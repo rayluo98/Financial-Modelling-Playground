@@ -56,6 +56,7 @@ CONSTITUENT_COLUMNS = [
     "weight",
     "shares_held",
     "market_value",
+    "constituent_rank",
     "isin",
     "figi",
     "us_code",
@@ -171,8 +172,10 @@ class MassiveAPI:
         addon = _ADDON_HINTS.get(endpoint, "the required Massive dataset")
         payload_status = (payload or {}).get("status", "")
         msg = (payload or {}).get("message") or (payload or {}).get("error") or ""
+        msg_lower = str(msg).lower()
+        is_unknown_key = status_code is not None and status_code >= 400 and "unknown api key" in msg_lower
 
-        if status_code in (401, 403) or str(payload_status).upper() == "NOT_AUTHORIZED":
+        if status_code in (401, 403) or str(payload_status).upper() == "NOT_AUTHORIZED" or is_unknown_key:
             detail = f" ({msg})" if msg else ""
             raise MassiveEntitlementError(
                 f"Access denied for {endpoint} [HTTP {status_code}]{detail}. "
@@ -248,7 +251,7 @@ class MassiveAPI:
         effective_date_lte: Optional[str] = None,
         processed_date: Optional[str] = None,
         limit: int = 1000,
-        sort: str = "weight.desc",
+        sort: str = "processed_date.desc",
         cache_dir: Optional[str | Path] = None,
         override: bool = False,
         max_pages: Optional[int] = None,
@@ -278,7 +281,7 @@ class MassiveAPI:
         df = self._normalize_df(rows, CONSTITUENT_COLUMNS)
 
         if not df.empty:
-            for num_col in ("weight", "shares_held", "market_value"):
+            for num_col in ("weight", "shares_held", "market_value", "constituent_rank"):
                 df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
 
         if cache_path is not None and not df.empty:
@@ -296,7 +299,7 @@ class MassiveAPI:
         effective_date_lte: Optional[str] = None,
         processed_date: Optional[str] = None,
         limit: int = 1000,
-        sort: str = "effective_date.desc",
+        sort: str = "processed_date.desc",
         cache_dir: Optional[str | Path] = None,
         override: bool = False,
         max_pages: Optional[int] = None,

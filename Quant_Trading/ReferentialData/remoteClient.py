@@ -18,6 +18,8 @@ import pyarrow.feather as pa_feather
 import pyarrow.parquet as pq
 import requests
 
+from ReferentialData.dataStore import pivot_etf_weights
+
 logger = logging.getLogger(__name__)
 
 
@@ -110,15 +112,69 @@ class RemoteDataClient:
 
     def read_etf_constituents(
         self,
-        composite_ticker: str,
+        composite_ticker: Optional[str | list[str]] = None,
         effective_date: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        constituent_tickers: Optional[list[str]] = None,
+        composite_tickers: Optional[list[str]] = None,
         fmt: Optional[str] = None,
     ) -> pd.DataFrame:
-        params = {
-            "composite_ticker": composite_ticker.upper(),
+        etfs: list[str] = []
+        if composite_ticker is not None:
+            if isinstance(composite_ticker, str):
+                etfs.append(composite_ticker)
+            else:
+                etfs.extend(composite_ticker)
+        if composite_tickers is not None:
+            etfs.extend(composite_tickers)
+        norm_etfs = sorted({s.strip().upper() for s in etfs if s and str(s).strip()})
+
+        params: dict[str, Any] = {
+            "composite_ticker": norm_etfs[0] if len(norm_etfs) == 1 else None,
+            "composite_tickers": ",".join(norm_etfs) if len(norm_etfs) > 1 else None,
             "effective_date": effective_date,
+            "start": start,
+            "end": end,
+            "constituent_tickers": (
+                ",".join(s.strip().upper() for s in constituent_tickers if s and str(s).strip())
+                if constituent_tickers
+                else None
+            ),
         }
         return self._get_table("/v1/etf-constituents", params, fmt=fmt).to_pandas()
+
+    def read_etf_weights(
+        self,
+        composite_tickers: Optional[str | list[str]] = None,
+        effective_date: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        symbols: Optional[list[str]] = None,
+        value_col: str = "weight",
+        include_non_equity: bool = False,
+        fill_value: Optional[float] = None,
+        fmt: Optional[str] = None,
+    ) -> pd.DataFrame:
+        df = self.read_etf_constituents(
+            composite_ticker=composite_tickers,
+            effective_date=effective_date,
+            start=start,
+            end=end,
+            constituent_tickers=symbols if (symbols and not include_non_equity) else None,
+            fmt=fmt,
+        )
+        pivoted = pivot_etf_weights(
+            df,
+            value_col=value_col,
+            include_non_equity=include_non_equity,
+            fill_value=fill_value,
+        )
+        if symbols and include_non_equity and not pivoted.empty:
+            wanted = [s.strip().upper() for s in symbols if s.strip().upper() in pivoted.columns]
+            pivoted = pivoted.loc[:, wanted]
+            pivoted.columns.name = "symbol"
+        return pivoted
 
     def read_etf_nav_flows(
         self,
