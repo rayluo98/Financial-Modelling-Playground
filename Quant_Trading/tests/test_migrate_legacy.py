@@ -216,6 +216,71 @@ class TestMigrateLegacyCache(unittest.TestCase):
             self.assertEqual(summary["hour_adjusted"]["files_scanned"], 1)
             self.assertEqual(summary["minute_raw"]["files_scanned"], 0)
 
+    def test_shard_compaction_merges_with_existing_partition_and_dedups(self) -> None:
+        import pandas as pd
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cache = base / "_Cache"
+            lake_dir = base / "datalake"
+            _build_legacy_cache(cache)
+
+            # Seed an existing minute partition with an overlapping row (older close=111.1) and a unique row (ZZZ)
+            with DataLake(lake_dir) as lake:
+                lake.write_bars(
+                    pd.DataFrame(
+                        [
+                            {
+                                "ticker": "AAPL",
+                                "ts": pd.Timestamp(1735828200000, unit="ms", tz="UTC"),
+                                "open": 100.0,
+                                "high": 101.0,
+                                "low": 99.0,
+                                "close": 111.1,
+                                "volume": 1.0,
+                                "vwap": 100.0,
+                                "transactions": 1.0,
+                                "otc": False,
+                            },
+                            {
+                                "ticker": "ZZZ",
+                                "ts": pd.Timestamp(1735828200000, unit="ms", tz="UTC"),
+                                "open": 10.0,
+                                "high": 10.0,
+                                "low": 10.0,
+                                "close": 10.0,
+                                "volume": 5.0,
+                                "vwap": 10.0,
+                                "transactions": 1.0,
+                                "otc": True,
+                            },
+                        ]
+                    ),
+                    timespan="minute",
+                    adjusted=False,
+                )
+
+            summary = run_migration(
+                cache_dir=cache,
+                lake_dir=lake_dir,
+                datasets=["minute", "hour"],
+                dry_run=False,
+            )
+            self.assertEqual(summary["minute_raw"]["errors"], 0)
+            self.assertEqual(summary["hour_raw"]["errors"], 0)
+            self.assertEqual(summary["hour_adjusted"]["errors"], 0)
+            self.assertEqual(summary["minute_raw"]["partitions_written"], 1)
+
+            with DataLake(lake_dir) as lake:
+                minute = lake.read_bars(timespan="minute", adjusted=False)
+                # 2 AAPL rows (sorted dir order puts _histo.csv=199.5 after _minute.csv=199.8, both beating existing=111.1) + 1 ZZZ row
+                self.assertEqual(len(minute), 3)
+                aapl_first = minute[(minute["ticker"] == "AAPL")].iloc[0]
+                self.assertAlmostEqual(aapl_first["close"], 199.5)
+                self.assertIn("ZZZ", set(minute["ticker"]))
+                # Verify sorted by (ticker, ts)
+                self.assertEqual(minute["ticker"].tolist(), ["AAPL", "AAPL", "ZZZ"])
+
 
 if __name__ == "__main__":
     unittest.main()

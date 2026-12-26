@@ -402,6 +402,57 @@ class TestDataLake(unittest.TestCase):
                 self.assertEqual(list(w_sub.columns), ["AAPL", "USCODE:999USDZ92"])
                 self.assertEqual(w_sub.columns.name, "symbol")
 
+    def test_write_bars_normalizes_mixed_otc_dtypes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with DataLake(tmpdir) as lake:
+                # Batch 1: no otc column
+                lake.write_bars(
+                    pd.DataFrame([{"ticker": "A", "ts": "2026-01-02T00:00:00Z", "close": 10.0}]),
+                    timespan="day",
+                    adjusted=False,
+                )
+                # Batch 2: float64 otc [1.0, 0.0, nan]
+                lake.write_bars(
+                    pd.DataFrame(
+                        [
+                            {"ticker": "B", "ts": "2026-01-02T00:00:00Z", "close": 20.0, "otc": 1.0},
+                            {"ticker": "C", "ts": "2026-01-02T00:00:00Z", "close": 30.0, "otc": 0.0},
+                            {"ticker": "D", "ts": "2026-01-02T00:00:00Z", "close": 40.0, "otc": float("nan")},
+                        ]
+                    ),
+                    timespan="day",
+                    adjusted=False,
+                )
+                # Batch 3: native bool
+                lake.write_bars(
+                    pd.DataFrame([{"ticker": "E", "ts": "2026-01-02T00:00:00Z", "close": 50.0, "otc": True}]),
+                    timespan="day",
+                    adjusted=False,
+                )
+                # Batch 4: mixed object column
+                lake.write_bars(
+                    pd.DataFrame(
+                        [
+                            {"ticker": "F", "ts": "2026-01-02T00:00:00Z", "close": 60.0, "otc": True},
+                            {"ticker": "G", "ts": "2026-01-02T00:00:00Z", "close": 70.0, "otc": "false"},
+                            {"ticker": "H", "ts": "2026-01-02T00:00:00Z", "close": 80.0, "otc": None},
+                        ]
+                    ),
+                    timespan="day",
+                    adjusted=False,
+                )
+
+                out = lake.read_bars(timespan="day", adjusted=False).set_index("ticker")
+                self.assertEqual(len(out), 8)
+                self.assertTrue(pd.isna(out.loc["A", "otc"]))
+                self.assertIs(bool(out.loc["B", "otc"]), True)
+                self.assertIs(bool(out.loc["C", "otc"]), False)
+                self.assertTrue(pd.isna(out.loc["D", "otc"]))
+                self.assertIs(bool(out.loc["E", "otc"]), True)
+                self.assertIs(bool(out.loc["F", "otc"]), True)
+                self.assertIs(bool(out.loc["G", "otc"]), False)
+                self.assertTrue(pd.isna(out.loc["H", "otc"]))
+
 
 if __name__ == "__main__":
     unittest.main()

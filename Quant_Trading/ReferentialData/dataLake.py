@@ -70,6 +70,33 @@ def _normalize_nullable_upper(series: pd.Series) -> pd.Series:
     return norm.mask(norm.isin(_NULL_STRINGS), pd.NA)
 
 
+def _normalize_nullable_bool(series: pd.Series) -> pd.Series:
+    """Vectorized normalization of mixed bool/numeric/string/null values to pandas ``boolean``."""
+    if str(series.dtype) == "boolean":
+        return series
+    if pd.api.types.is_bool_dtype(series):
+        return series.astype("boolean")
+
+    out = pd.Series(pd.NA, index=series.index, dtype="boolean")
+    if pd.api.types.is_numeric_dtype(series):
+        out = out.mask(series == 1, True)
+        out = out.mask(series == 0, False)
+        return out
+
+    as_str = series.astype("string").str.strip().str.lower()
+    out = out.mask(as_str.isin(["true", "1", "1.0", "yes"]), True)
+    out = out.mask(as_str.isin(["false", "0", "0.0", "no"]), False)
+    return out
+
+
+def _normalize_bar_types(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure mixed-batch bar columns (e.g. ``otc``) share Arrow-safe dtypes before Parquet write."""
+    work = df.copy()
+    if "otc" in work.columns:
+        work["otc"] = _normalize_nullable_bool(work["otc"])
+    return work
+
+
 def _ensure_constituent_key(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize nullable ``constituent_ticker`` and derive a non-null ``constituent_key``."""
     work = df.copy()
@@ -228,15 +255,122 @@ class DataLake:
                 part_path = base_dir / f"year={int(year)}" / f"month={int(month):02d}" / "part.parquet"
                 payload = chunk.drop(columns=["_year", "_month"])
                 written.append(
-                    self._write_partition(part_path, payload, ["ticker", "ts"], ["ticker", "ts"])
+                    self._write_partition(
+                        part_path,
+                        payload,
+                        ["ticker", "ts"],
+                        ["ticker", "ts"],
+                        pre_dedup_fn=_normalize_bar_types,
+                    )
                 )
         else:
             for year, chunk in work.groupby("_year", sort=True):
                 part_path = base_dir / f"year={int(year)}" / "part.parquet"
                 payload = chunk.drop(columns=["_year"])
                 written.append(
-                    self._write_partition(part_path, payload, ["ticker", "ts"], ["ticker", "ts"])
+                    self._write_partition(
+                        part_path,
+                        payload,
+                        ["ticker", "ts"],
+                        ["ticker", "ts"],
+                        pre_dedup_fn=_normalize_bar_types,
+                    )
                 )
+        return written
+
+    def compact_bar_shards(
+        self,
+        stage_root: str | Path,
+        timespan: str,
+        adjusted: bool,
+        temp_dir: Optional[str | Path] = None,
+    ) -> int:
+        """Compact local staged ``shard_*.parquet`` files into ZSTD lake partitions in one DuckDB pass."""
+        stage_path = Path(stage_root)
+        if not stage_path.is_dir():
+            return 0
+
+        shard_dirs: dict[Path, list[Path]] = {}
+        for shard in sorted(stage_path.rglob("shard_*.parquet")):
+            rel_dir = shard.parent.relative_to(stage_path)
+            shard_dirs.setdefault(rel_dir, []).append(shard)
+
+        if not shard_dirs:
+            return 0
+
+        adj_tag = "true" if adjusted else "false"
+        base_dir = self.root / "market_bars" / f"timespan={timespan}" / f"adjusted={adj_tag}"
+        con = duckdb.connect(database=":memory:")
+        written = 0
+        try:
+            if temp_dir is not None:
+                td = Path(temp_dir)
+                td.mkdir(parents=True, exist_ok=True)
+                td_sql = td.resolve().as_posix().replace("'", "''")
+                con.execute(f"SET temp_directory = '{td_sql}'")
+
+            for rel_dir in sorted(shard_dirs):
+                shards = sorted(shard_dirs[rel_dir])
+                target_path = base_dir / rel_dir / "part.parquet"
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = target_path.with_suffix(".parquet.tmp")
+
+                select_parts: list[str] = []
+                if target_path.is_file():
+                    existing_sql = self._sql_file_list([target_path])
+                    select_parts.append(
+                        f"SELECT CAST(ticker AS VARCHAR) AS ticker, "
+                        f"CAST(ts AS TIMESTAMPTZ) AS ts, "
+                        f"CAST(open AS DOUBLE) AS open, "
+                        f"CAST(high AS DOUBLE) AS high, "
+                        f"CAST(low AS DOUBLE) AS low, "
+                        f"CAST(close AS DOUBLE) AS close, "
+                        f"CAST(volume AS DOUBLE) AS volume, "
+                        f"CAST(vwap AS DOUBLE) AS vwap, "
+                        f"CAST(transactions AS DOUBLE) AS transactions, "
+                        f"CAST(otc AS BOOLEAN) AS otc, "
+                        f"0 AS _prio, '' AS _fname "
+                        f"FROM read_parquet({existing_sql}, union_by_name=true)"
+                    )
+
+                shard_sql = self._sql_file_list(shards)
+                select_parts.append(
+                    f"SELECT CAST(ticker AS VARCHAR) AS ticker, "
+                    f"CAST(ts AS TIMESTAMPTZ) AS ts, "
+                    f"CAST(open AS DOUBLE) AS open, "
+                    f"CAST(high AS DOUBLE) AS high, "
+                    f"CAST(low AS DOUBLE) AS low, "
+                    f"CAST(close AS DOUBLE) AS close, "
+                    f"CAST(volume AS DOUBLE) AS volume, "
+                    f"CAST(vwap AS DOUBLE) AS vwap, "
+                    f"CAST(transactions AS DOUBLE) AS transactions, "
+                    f"CAST(otc AS BOOLEAN) AS otc, "
+                    f"1 AS _prio, filename AS _fname "
+                    f"FROM read_parquet({shard_sql}, union_by_name=true, filename=true)"
+                )
+
+                union_sql = " UNION ALL BY NAME ".join(select_parts)
+                tmp_sql = tmp_path.resolve().as_posix().replace("'", "''")
+                con.execute(
+                    f"COPY ("
+                    f"  WITH combined AS ({union_sql}) "
+                    f"  SELECT ticker, ts, open, high, low, close, volume, vwap, transactions, otc "
+                    f"  FROM combined "
+                    f"  QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker, ts ORDER BY _prio DESC, _fname DESC) = 1 "
+                    f"  ORDER BY ticker, ts"
+                    f") TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {self.row_group_size})"
+                )
+                os.replace(tmp_path, target_path)
+                for shard in shards:
+                    shard.unlink(missing_ok=True)
+                written += 1
+                logger.info(
+                    "Compacted %d shard(s) -> %s",
+                    len(shards),
+                    target_path,
+                )
+        finally:
+            con.close()
         return written
 
     def write_etf_constituents(self, df: pd.DataFrame) -> list[Path]:

@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import shutil
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Optional
@@ -31,12 +32,12 @@ import pandas as pd
 
 try:
     from configLoader import StorageConfig
-    from ReferentialData.dataLake import DataLake
+    from ReferentialData.dataLake import DataLake, _normalize_nullable_bool
     from ReferentialData.mariaDbConnection import MariaDBConnection
     from ReferentialData.sqlConnection import SQLConnection
 except ImportError:
     from configLoader import StorageConfig
-    from dataLake import DataLake
+    from dataLake import DataLake, _normalize_nullable_bool
     from mariaDbConnection import MariaDBConnection
     from sqlConnection import SQLConnection
 
@@ -134,7 +135,9 @@ def _normalize_bar_df(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
             work[col] = pd.NA
 
     if "otc" not in work.columns:
-        work["otc"] = pd.NA
+        work["otc"] = pd.Series(pd.NA, index=work.index, dtype="boolean")
+    else:
+        work["otc"] = _normalize_nullable_bool(work["otc"])
 
     return work[BAR_COLUMNS]
 
@@ -382,6 +385,42 @@ def _flush_bars(
     buffer.clear()
 
 
+def _stage_bars_to_shards(
+    buffer: list[pd.DataFrame],
+    stage_root: Path,
+    timespan: str,
+    shard_counter: list[int],
+) -> None:
+    """Deduplicate a batch buffer and write Snappy Parquet shard(s) to local staging."""
+    if not buffer:
+        return
+    batch_df = pd.concat(buffer, ignore_index=True)
+    buffer.clear()
+    if batch_df.empty:
+        return
+    if "otc" in batch_df.columns:
+        batch_df["otc"] = _normalize_nullable_bool(batch_df["otc"])
+    batch_df = batch_df.drop_duplicates(subset=["ticker", "ts"], keep="last")
+    batch_df["_year"] = batch_df["ts"].dt.year
+    if timespan == "minute":
+        batch_df["_month"] = batch_df["ts"].dt.month
+        for (year, month), chunk in batch_df.groupby(["_year", "_month"], sort=True):
+            shard_dir = stage_root / f"year={int(year)}" / f"month={int(month):02d}"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            seq = shard_counter[0]
+            shard_counter[0] += 1
+            payload = chunk.drop(columns=["_year", "_month"])
+            payload.to_parquet(shard_dir / f"shard_{seq:06d}.parquet", engine="pyarrow", compression="snappy", index=False)
+    else:
+        for year, chunk in batch_df.groupby("_year", sort=True):
+            shard_dir = stage_root / f"year={int(year)}"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            seq = shard_counter[0]
+            shard_counter[0] += 1
+            payload = chunk.drop(columns=["_year"])
+            payload.to_parquet(shard_dir / f"shard_{seq:06d}.parquet", engine="pyarrow", compression="snappy", index=False)
+
+
 def migrate_stocks_folder(
     cache_dir: Path,
     lake: DataLake,
@@ -389,8 +428,8 @@ def migrate_stocks_folder(
     db: Optional[SQLConnection] = None,
     tickers: Optional[Iterable[str]] = None,
     limit: Optional[int] = None,
-    batch_size_hour: int = 25,
-    batch_size_minute: int = 5,
+    batch_size_hour: int = 50,
+    batch_size_minute: int = 20,
     dry_run: bool = False,
 ) -> dict[str, DatasetStats]:
     out_stats: dict[str, DatasetStats] = {}
@@ -419,110 +458,157 @@ def migrate_stocks_folder(
     hour_adj_buf: list[pd.DataFrame] = []
     oa_buf: list[pd.DataFrame] = []
     splits_buf: list[pd.DataFrame] = []
+    shard_counters = {"minute_raw": [0], "hour_raw": [0], "hour_adjusted": [0]}
 
-    for tkr_dir in _filter_ticker_dirs(stocks_dir, tickers=tickers, limit=limit):
-        ticker = tkr_dir.name
-        for path in sorted(tkr_dir.iterdir()):
-            if not path.is_file():
-                continue
-            kind = classify_stock_file(ticker, path)
-            if kind is None:
-                continue
+    ticker_dirs = _filter_ticker_dirs(stocks_dir, tickers=tickers, limit=limit)
+    total_dirs = len(ticker_dirs)
 
-            if kind == "splits" and want_splits:
-                st = out_stats["splits"]
-                st.files_scanned += 1
-                try:
-                    raw = pd.read_csv(path)
-                except Exception as exc:
-                    logger.error("Failed reading %s: %s", path, exc)
-                    st.errors += 1
+    use_staging = not dry_run and (want_minute or want_hour)
+    stage_ctx = tempfile.TemporaryDirectory(prefix="quant_stage_") if use_staging else None
+    try:
+        stage_base = Path(stage_ctx.name) if stage_ctx is not None else None
+        for idx, tkr_dir in enumerate(ticker_dirs, start=1):
+            if idx % 100 == 0 or idx == total_dirs:
+                logger.info("Scanning Stocks folder %d/%d (%s)", idx, total_dirs, tkr_dir.name)
+            ticker = tkr_dir.name
+            for path in sorted(tkr_dir.iterdir()):
+                if not path.is_file():
                     continue
-                if {"execution_date", "split_from", "split_to"}.issubset(raw.columns):
-                    part = pd.DataFrame(
-                        {
-                            "ticker": ticker.upper(),
-                            "execution_date": raw["execution_date"],
-                            "split_from": pd.to_numeric(raw["split_from"], errors="coerce"),
-                            "split_to": pd.to_numeric(raw["split_to"], errors="coerce"),
-                        }
-                    ).dropna(subset=["execution_date", "split_from", "split_to"])
-                    st.rows_read += len(part)
-                    splits_buf.append(part)
-                else:
-                    st.skipped_files += 1
-
-            elif kind == "shares_outstanding" and want_oa:
-                st = out_stats["shares_outstanding"]
-                st.files_scanned += 1
-                try:
-                    raw = pd.read_csv(path)
-                except Exception as exc:
-                    logger.error("Failed reading %s: %s", path, exc)
-                    st.errors += 1
-                    continue
-                raw = raw.loc[:, ~raw.columns.astype(str).str.startswith("Unnamed:")].copy()
-                if {"Timestamp", "Static"}.issubset(raw.columns):
-                    part = pd.DataFrame(
-                        {
-                            "ticker": ticker.upper(),
-                            "effective_date": raw["Timestamp"],
-                            "shares_outstanding": pd.to_numeric(raw["Static"], errors="coerce"),
-                        }
-                    ).dropna(subset=["effective_date", "shares_outstanding"])
-                    st.rows_read += len(part)
-                    oa_buf.append(part)
-                else:
-                    st.skipped_files += 1
-
-            elif kind in ("minute_raw", "hour_raw", "hour_adjusted"):
-                if kind == "minute_raw" and not want_minute:
-                    continue
-                if kind in ("hour_raw", "hour_adjusted") and not want_hour:
+                kind = classify_stock_file(ticker, path)
+                if kind is None:
                     continue
 
-                st = out_stats[kind]
-                st.files_scanned += 1
-                try:
-                    raw = pd.read_csv(path)
-                except Exception as exc:
-                    logger.error("Failed reading %s: %s", path, exc)
-                    st.errors += 1
-                    continue
+                if kind == "splits" and want_splits:
+                    st = out_stats["splits"]
+                    st.files_scanned += 1
+                    try:
+                        raw = pd.read_csv(path)
+                    except Exception as exc:
+                        logger.error("Failed reading %s: %s", path, exc)
+                        st.errors += 1
+                        continue
+                    if {"execution_date", "split_from", "split_to"}.issubset(raw.columns):
+                        part = pd.DataFrame(
+                            {
+                                "ticker": ticker.upper(),
+                                "execution_date": raw["execution_date"],
+                                "split_from": pd.to_numeric(raw["split_from"], errors="coerce"),
+                                "split_to": pd.to_numeric(raw["split_to"], errors="coerce"),
+                            }
+                        ).dropna(subset=["execution_date", "split_from", "split_to"])
+                        st.rows_read += len(part)
+                        splits_buf.append(part)
+                    else:
+                        st.skipped_files += 1
 
-                bar_df = _normalize_bar_df(raw, ticker)
-                if bar_df.empty:
-                    st.skipped_files += 1
-                    continue
+                elif kind == "shares_outstanding" and want_oa:
+                    st = out_stats["shares_outstanding"]
+                    st.files_scanned += 1
+                    try:
+                        raw = pd.read_csv(path)
+                    except Exception as exc:
+                        logger.error("Failed reading %s: %s", path, exc)
+                        st.errors += 1
+                        continue
+                    raw = raw.loc[:, ~raw.columns.astype(str).str.startswith("Unnamed:")].copy()
+                    if {"Timestamp", "Static"}.issubset(raw.columns):
+                        part = pd.DataFrame(
+                            {
+                                "ticker": ticker.upper(),
+                                "effective_date": raw["Timestamp"],
+                                "shares_outstanding": pd.to_numeric(raw["Static"], errors="coerce"),
+                            }
+                        ).dropna(subset=["effective_date", "shares_outstanding"])
+                        st.rows_read += len(part)
+                        oa_buf.append(part)
+                    else:
+                        st.skipped_files += 1
 
-                st.rows_read += len(bar_df)
-                if kind == "minute_raw":
-                    min_buf.append(bar_df)
-                    if len(min_buf) >= batch_size_minute:
-                        _flush_bars(min_buf, lake, "minute", False, st, dry_run)
-                elif kind == "hour_raw":
-                    hour_raw_buf.append(bar_df)
-                    if len(hour_raw_buf) >= batch_size_hour:
-                        _flush_bars(hour_raw_buf, lake, "hour", False, st, dry_run)
-                else:
-                    hour_adj_buf.append(bar_df)
-                    if len(hour_adj_buf) >= batch_size_hour:
-                        _flush_bars(hour_adj_buf, lake, "hour", True, st, dry_run)
+                elif kind in ("minute_raw", "hour_raw", "hour_adjusted"):
+                    if kind == "minute_raw" and not want_minute:
+                        continue
+                    if kind in ("hour_raw", "hour_adjusted") and not want_hour:
+                        continue
 
-    # Flush remaining buffers
-    if want_minute:
-        _flush_bars(min_buf, lake, "minute", False, out_stats["minute_raw"], dry_run)
-    if want_hour:
-        _flush_bars(hour_raw_buf, lake, "hour", False, out_stats["hour_raw"], dry_run)
-        _flush_bars(hour_adj_buf, lake, "hour", True, out_stats["hour_adjusted"], dry_run)
-    if want_oa and oa_buf and not dry_run:
-        oa_df = pd.concat(oa_buf, ignore_index=True)
-        out_stats["shares_outstanding"].partitions_written += len(
-            lake.write_shares_outstanding(oa_df)
-        )
-    if want_splits and splits_buf and not dry_run and db is not None:
-        splits_df = pd.concat(splits_buf, ignore_index=True)
-        db.upsert_dataframe("corporate_actions_splits", splits_df)
+                    st = out_stats[kind]
+                    st.files_scanned += 1
+                    try:
+                        raw = pd.read_csv(path)
+                    except Exception as exc:
+                        logger.error("Failed reading %s: %s", path, exc)
+                        st.errors += 1
+                        continue
+
+                    bar_df = _normalize_bar_df(raw, ticker)
+                    if bar_df.empty:
+                        st.skipped_files += 1
+                        continue
+
+                    st.rows_read += len(bar_df)
+                    if kind == "minute_raw":
+                        min_buf.append(bar_df)
+                        if len(min_buf) >= batch_size_minute:
+                            if dry_run:
+                                min_buf.clear()
+                            else:
+                                _stage_bars_to_shards(min_buf, stage_base / "minute_raw", "minute", shard_counters["minute_raw"])
+                    elif kind == "hour_raw":
+                        hour_raw_buf.append(bar_df)
+                        if len(hour_raw_buf) >= batch_size_hour:
+                            if dry_run:
+                                hour_raw_buf.clear()
+                            else:
+                                _stage_bars_to_shards(hour_raw_buf, stage_base / "hour_raw", "hour", shard_counters["hour_raw"])
+                    else:
+                        hour_adj_buf.append(bar_df)
+                        if len(hour_adj_buf) >= batch_size_hour:
+                            if dry_run:
+                                hour_adj_buf.clear()
+                            else:
+                                _stage_bars_to_shards(hour_adj_buf, stage_base / "hour_adjusted", "hour", shard_counters["hour_adjusted"])
+
+        # Flush remaining buffers and compact staged shards into ZSTD lake partitions
+        if want_minute:
+            if dry_run:
+                min_buf.clear()
+            else:
+                _stage_bars_to_shards(min_buf, stage_base / "minute_raw", "minute", shard_counters["minute_raw"])
+                out_stats["minute_raw"].partitions_written += lake.compact_bar_shards(
+                    stage_base / "minute_raw",
+                    timespan="minute",
+                    adjusted=False,
+                    temp_dir=stage_base / "duckdb_tmp",
+                )
+        if want_hour:
+            if dry_run:
+                hour_raw_buf.clear()
+                hour_adj_buf.clear()
+            else:
+                _stage_bars_to_shards(hour_raw_buf, stage_base / "hour_raw", "hour", shard_counters["hour_raw"])
+                out_stats["hour_raw"].partitions_written += lake.compact_bar_shards(
+                    stage_base / "hour_raw",
+                    timespan="hour",
+                    adjusted=False,
+                    temp_dir=stage_base / "duckdb_tmp",
+                )
+                _stage_bars_to_shards(hour_adj_buf, stage_base / "hour_adjusted", "hour", shard_counters["hour_adjusted"])
+                out_stats["hour_adjusted"].partitions_written += lake.compact_bar_shards(
+                    stage_base / "hour_adjusted",
+                    timespan="hour",
+                    adjusted=True,
+                    temp_dir=stage_base / "duckdb_tmp",
+                )
+        if want_oa and oa_buf and not dry_run:
+            oa_df = pd.concat(oa_buf, ignore_index=True)
+            out_stats["shares_outstanding"].partitions_written += len(
+                lake.write_shares_outstanding(oa_df)
+            )
+        if want_splits and splits_buf and not dry_run and db is not None:
+            splits_df = pd.concat(splits_buf, ignore_index=True)
+            db.upsert_dataframe("corporate_actions_splits", splits_df)
+    finally:
+        if stage_ctx is not None:
+            stage_ctx.cleanup()
 
     return out_stats
 
@@ -608,7 +694,7 @@ def main() -> None:
         "--datasets",
         nargs="+",
         default=["all"],
-        choices=["all", *ALL_DATASETS],
+        choices=["all", *ALL_DATASETS, "hour", "minute"],
         help="Subset of datasets to migrate",
     )
     parser.add_argument("--tickers", nargs="+", default=None, help="Restrict migration to specific tickers")
