@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <stdexcept>
 
+#include "Filtering/KalmanFilter/kalman_core.h"
 #include "PathSignatures/p_metric.h"
 
 namespace py = pybind11;
@@ -12,6 +13,9 @@ namespace {
 
 using FloatArray = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
+// ---------------------------------------------------------------------------
+// path_signatures bindings
+// ---------------------------------------------------------------------------
 double pvar_1d(const FloatArray& arr, double p) {
     const py::buffer_info info = arr.request();
     if (info.ndim != 1) {
@@ -60,6 +64,206 @@ py::array_t<double> pvar_batch_2d(const FloatArray& arr, double p, bool return_n
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// filtering bindings (Kalman filters)
+// ---------------------------------------------------------------------------
+py::tuple py_univariate_filter(
+    const FloatArray& y,
+    double init_mu,
+    double init_cov,
+    double obs_cov,
+    double trans_cov
+) {
+    const py::buffer_info y_info = y.request();
+    if (y_info.ndim != 1) {
+        throw std::invalid_argument("Expected a 1D array for y");
+    }
+    const auto n = static_cast<std::size_t>(y_info.shape[0]);
+    const auto* y_ptr = static_cast<const double*>(y_info.ptr);
+
+    py::array_t<double> means(static_cast<py::ssize_t>(n));
+    py::array_t<double> covs(static_cast<py::ssize_t>(n));
+    auto* m_ptr = static_cast<double*>(means.request().ptr);
+    auto* c_ptr = static_cast<double*>(covs.request().ptr);
+
+    {
+        py::gil_scoped_release release;
+        quant_filtering::univariate_filter(
+            y_ptr, n, init_mu, init_cov, obs_cov, trans_cov, m_ptr, c_ptr
+        );
+    }
+    return py::make_tuple(means, covs);
+}
+
+py::dict py_univariate_filter_diagnostics(
+    const FloatArray& y,
+    double init_mu,
+    double init_cov,
+    double obs_cov,
+    double trans_cov
+) {
+    const py::buffer_info y_info = y.request();
+    if (y_info.ndim != 1) {
+        throw std::invalid_argument("Expected a 1D array for y");
+    }
+    const auto n = static_cast<std::size_t>(y_info.shape[0]);
+    const auto* y_ptr = static_cast<const double*>(y_info.ptr);
+
+    py::array_t<double> means(static_cast<py::ssize_t>(n));
+    py::array_t<double> covs(static_cast<py::ssize_t>(n));
+    py::array_t<double> innov(static_cast<py::ssize_t>(n));
+    py::array_t<double> innov_var(static_cast<py::ssize_t>(n));
+    auto* m_ptr = static_cast<double*>(means.request().ptr);
+    auto* c_ptr = static_cast<double*>(covs.request().ptr);
+    auto* i_ptr = static_cast<double*>(innov.request().ptr);
+    auto* s_ptr = static_cast<double*>(innov_var.request().ptr);
+
+    double log_lik = 0.0;
+    {
+        py::gil_scoped_release release;
+        log_lik = quant_filtering::univariate_filter(
+            y_ptr, n, init_mu, init_cov, obs_cov, trans_cov, m_ptr, c_ptr, i_ptr, s_ptr
+        );
+    }
+
+    py::dict res;
+    res["means"] = means;
+    res["covs"] = covs;
+    res["innovations"] = innov;
+    res["innovation_vars"] = innov_var;
+    res["log_likelihood"] = log_lik;
+    return res;
+}
+
+void parse_init_2d(
+    const py::object& init_mean_obj,
+    const py::object& init_cov_obj,
+    double out_mean[2],
+    double out_cov[4]
+) {
+    if (init_mean_obj.is_none()) {
+        out_mean[0] = 0.0;
+        out_mean[1] = 0.0;
+    } else {
+        FloatArray m_arr = init_mean_obj.cast<FloatArray>();
+        const py::buffer_info m_info = m_arr.request();
+        if (m_info.ndim != 1 || m_info.shape[0] != 2) {
+            throw std::invalid_argument("init_mean must have shape (2,)");
+        }
+        const auto* mp = static_cast<const double*>(m_info.ptr);
+        out_mean[0] = mp[0];
+        out_mean[1] = mp[1];
+    }
+
+    if (init_cov_obj.is_none()) {
+        out_cov[0] = 1.0;
+        out_cov[1] = 0.0;
+        out_cov[2] = 0.0;
+        out_cov[3] = 1.0;
+    } else {
+        FloatArray c_arr = init_cov_obj.cast<FloatArray>();
+        const py::buffer_info c_info = c_arr.request();
+        if (c_info.ndim != 2 || c_info.shape[0] != 2 || c_info.shape[1] != 2) {
+            throw std::invalid_argument("init_cov must have shape (2, 2)");
+        }
+        const auto* cp = static_cast<const double*>(c_info.ptr);
+        out_cov[0] = cp[0];
+        out_cov[1] = cp[1];
+        out_cov[2] = cp[2];
+        out_cov[3] = cp[3];
+    }
+}
+
+py::tuple py_pairs_slope_intercept_filter(
+    const FloatArray& x,
+    const FloatArray& y,
+    double delta,
+    double obs_cov,
+    const py::object& init_mean,
+    const py::object& init_cov
+) {
+    const py::buffer_info x_info = x.request();
+    const py::buffer_info y_info = y.request();
+    if (x_info.ndim != 1 || y_info.ndim != 1) {
+        throw std::invalid_argument("Expected 1D arrays for x and y");
+    }
+    if (x_info.shape[0] != y_info.shape[0]) {
+        throw std::invalid_argument("x and y must have the same length");
+    }
+
+    double m0[2];
+    double p0[4];
+    parse_init_2d(init_mean, init_cov, m0, p0);
+
+    const auto n = static_cast<std::size_t>(x_info.shape[0]);
+    const auto* x_ptr = static_cast<const double*>(x_info.ptr);
+    const auto* y_ptr = static_cast<const double*>(y_info.ptr);
+
+    py::array_t<double> means({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(2)});
+    py::array_t<double> covs({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(2), static_cast<py::ssize_t>(2)});
+    auto* m_ptr = static_cast<double*>(means.request().ptr);
+    auto* c_ptr = static_cast<double*>(covs.request().ptr);
+
+    {
+        py::gil_scoped_release release;
+        quant_filtering::pairs_slope_intercept_filter(
+            x_ptr, y_ptr, n, delta, obs_cov, m0, p0, m_ptr, c_ptr
+        );
+    }
+    return py::make_tuple(means, covs);
+}
+
+py::dict py_pairs_slope_intercept_diagnostics(
+    const FloatArray& x,
+    const FloatArray& y,
+    double delta,
+    double obs_cov,
+    const py::object& init_mean,
+    const py::object& init_cov
+) {
+    const py::buffer_info x_info = x.request();
+    const py::buffer_info y_info = y.request();
+    if (x_info.ndim != 1 || y_info.ndim != 1) {
+        throw std::invalid_argument("Expected 1D arrays for x and y");
+    }
+    if (x_info.shape[0] != y_info.shape[0]) {
+        throw std::invalid_argument("x and y must have the same length");
+    }
+
+    double m0[2];
+    double p0[4];
+    parse_init_2d(init_mean, init_cov, m0, p0);
+
+    const auto n = static_cast<std::size_t>(x_info.shape[0]);
+    const auto* x_ptr = static_cast<const double*>(x_info.ptr);
+    const auto* y_ptr = static_cast<const double*>(y_info.ptr);
+
+    py::array_t<double> means({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(2)});
+    py::array_t<double> covs({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(2), static_cast<py::ssize_t>(2)});
+    py::array_t<double> innov(static_cast<py::ssize_t>(n));
+    py::array_t<double> innov_var(static_cast<py::ssize_t>(n));
+    auto* m_ptr = static_cast<double*>(means.request().ptr);
+    auto* c_ptr = static_cast<double*>(covs.request().ptr);
+    auto* i_ptr = static_cast<double*>(innov.request().ptr);
+    auto* s_ptr = static_cast<double*>(innov_var.request().ptr);
+
+    double log_lik = 0.0;
+    {
+        py::gil_scoped_release release;
+        log_lik = quant_filtering::pairs_slope_intercept_filter(
+            x_ptr, y_ptr, n, delta, obs_cov, m0, p0, m_ptr, c_ptr, i_ptr, s_ptr
+        );
+    }
+
+    py::dict res;
+    res["means"] = means;
+    res["covs"] = covs;
+    res["innovations"] = innov;
+    res["innovation_vars"] = innov_var;
+    res["log_likelihood"] = log_lik;
+    return res;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_quant_core, m) {
@@ -87,5 +291,49 @@ PYBIND11_MODULE(_quant_core, m) {
         py::arg("p"),
         py::arg("return_norm") = false,
         "Compute p-variation for each row of a 2D (M, N) array in a single GIL-free C++ call."
+    );
+
+    auto flt = m.def_submodule("filtering", "Native C++17 Kalman filtering kernels.");
+    flt.def(
+        "univariate_filter",
+        &py_univariate_filter,
+        py::arg("y"),
+        py::arg("init_mu") = 0.0,
+        py::arg("init_cov") = 1.0,
+        py::arg("obs_cov") = 1.0,
+        py::arg("trans_cov") = 1.0,
+        "Run exact 1D random-walk Kalman filter (Joseph form, GIL released)."
+    );
+    flt.def(
+        "univariate_filter_diagnostics",
+        &py_univariate_filter_diagnostics,
+        py::arg("y"),
+        py::arg("init_mu") = 0.0,
+        py::arg("init_cov") = 1.0,
+        py::arg("obs_cov") = 1.0,
+        py::arg("trans_cov") = 1.0,
+        "Run exact 1D Kalman filter returning means, covs, innovations, innovation_vars, and log_likelihood."
+    );
+    flt.def(
+        "pairs_slope_intercept_filter",
+        &py_pairs_slope_intercept_filter,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("delta") = 1e-5,
+        py::arg("obs_cov") = 1.0,
+        py::arg("init_mean") = py::none(),
+        py::arg("init_cov") = py::none(),
+        "Run exact 2D time-varying slope/intercept Kalman filter (Joseph form, GIL released)."
+    );
+    flt.def(
+        "pairs_slope_intercept_diagnostics",
+        &py_pairs_slope_intercept_diagnostics,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("delta") = 1e-5,
+        py::arg("obs_cov") = 1.0,
+        py::arg("init_mean") = py::none(),
+        py::arg("init_cov") = py::none(),
+        "Run exact 2D pairs Kalman filter returning means, covs, innovations, innovation_vars, and log_likelihood."
     );
 }
