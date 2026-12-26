@@ -1,0 +1,19 @@
+"""Native C++ extension package for Quant_Trading."""
+
+from __future__ import annotations
+
+try:
+    from . import _quant_core
+
+    HAS_NATIVE_CORE = True
+    path_signatures = _quant_core.path_signatures
+except ImportError as exc:  # pragma: no cover - triggered only before building
+    _quant_core = None
+    path_signatures = None
+    HAS_NATIVE_CORE = False
+    raise ImportError(
+        "Native extension C2Py._quant_core is not built. Build it with:\n"
+        "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+    ) from exc
+
+__all__ = ["HAS_NATIVE_CORE", "_quant_core", "path_signatures"]
