@@ -139,11 +139,12 @@ See [`deploy/docker-compose.yml`](deploy/docker-compose.yml), [`deploy/Dockerfil
 | [`JanitorAPI(Crawlers)/`](JanitorAPI(Crawlers)/) | Modernized `BaseCrawler` + audit notes on TradingEconomics/Zacks/Investing.com |
 | [`configLoader.py`](configLoader.py) | Unified environment-driven `StorageConfig` |
 | [`deploy/`](deploy/) | Read-only Docker + optional TLS reverse-proxy templates |
-| [`BetaModels/`](BetaModels/) | Beta calibration & correlation bucketing (wired to `open_data_store()`) |
-| [`DataAnalysis/`](DataAnalysis/) | Returns & cross-sectional EDA scripts |
+| [`CMakeLists.txt`](CMakeLists.txt) & [`C2Py/`](C2Py/) | Native C++17 `pybind11` extension (`_quant_core`: `path_signatures`, `filtering`, `stats`) |
+| [`BetaModels/`](BetaModels/) | Beta calibration & correlation bucketing (uses `open_data_store()` + `_quant_core.stats`) |
+| [`DataAnalysis/`](DataAnalysis/) | Returns EDA + pure C++17 `stats_core` (Hurst, rolling Hurst, pairwise beta/corr, rolling OLS) |
 | [`Factor Modeling/`](Factor%20Modeling/) | Replication arb & factor modeling research |
-| [`Filtering/`](Filtering/) | Kalman filter models |
-| [`PathSignatures/`](PathSignatures/) | C++ `p_metric.cpp` p-variation & path signatures (next `pybind11` target) |
+| [`Filtering/`](Filtering/) | Pure C++17 `kalman_core` (1D & 2D Joseph-form Kalman filters + log-likelihood) |
+| [`PathSignatures/`](PathSignatures/) | Pure C++17 `p_metric` (p-variation & norm) + path signatures |
 | [`OptimizationEngine/`](OptimizationEngine/) | MIP & numerical optimization |
 | [`BacktestEngine/`](BacktestEngine/) & [`AlgoRunner/`](AlgoRunner/) | Order book backtest engine & live runner |
 | [`tests/`](tests/) | Unit test suite (`python -m unittest discover -s tests -v`) |
@@ -168,7 +169,25 @@ See [`deploy/docker-compose.yml`](deploy/docker-compose.yml), [`deploy/Dockerfil
 
 ---
 
-## 7. Quickstart Commands
+## 7. Native C++17 Extension (`C2Py._quant_core`)
+
+Pure C++17 numerical cores live alongside their domain modules (zero Python headers, reusable from standalone C++ tools) and are bound via `pybind11` with zero-copy NumPy buffers and GIL release:
+
+| Submodule | Exported Functions | C++ Source |
+| --- | --- | --- |
+| `C2Py.path_signatures` | `pvar`, `pvar_norm`, `pvar_batch` | [`PathSignatures/p_metric.cpp`](PathSignatures/p_metric.cpp) |
+| `C2Py.filtering` | `univariate_filter`, `univariate_filter_diagnostics`, `pairs_slope_intercept_filter`, `pairs_slope_intercept_diagnostics` | [`Filtering/KalmanFilter/kalman_core.cpp`](Filtering/KalmanFilter/kalman_core.cpp) |
+| `C2Py.stats` | `hurst_exponent`, `rolling_hurst`, `pairwise_beta_corr`, `rolling_ols_beta` | [`DataAnalysis/stats_core.cpp`](DataAnalysis/stats_core.cpp) |
+
+Build command:
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+```
+
+---
+
+## 8. Quickstart Commands
 
 ```powershell
 # Run full unit test suite

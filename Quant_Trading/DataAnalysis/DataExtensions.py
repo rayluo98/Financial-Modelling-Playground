@@ -145,20 +145,31 @@ def calcHurst(df:pd.DataFrame, df2:pd.DataFrame, mu: float):
     
 
 @staticmethod
-def hurst(ts):
-    """Calculates the Hurst Exponent of the time series vector ts"""
+def hurst(ts, min_lag: int = 2, max_lag: int = 100):
+    """Calculates the Hurst Exponent of the time series vector ts (native C++)."""
+    from C2Py import stats as _stats
 
-    # Create the range of lag values
-    lags = range(2, 100)
+    return float(_stats.hurst_exponent(np.asarray(ts, dtype=np.float64), int(min_lag), int(max_lag)))
 
-    # Calculate the array of the variances of the lagged differences
-    tau = [np.sqrt(np.std(np.subtract(ts[lag:], ts[:-lag]))) for lag in lags]
 
-    # Use a linear fit to estimate the Hurst Exponent
-    poly = np.polyfit(np.log(lags), np.log(tau), 1)
+@staticmethod
+def rolling_hurst(ts, window: int, min_lag: int = 2, max_lag: int = 20):
+    """Causal rolling Hurst exponent over trailing windows (native C++)."""
+    from C2Py import stats as _stats
 
-    # Return the Hurst exponent from the polyfit output
-    return poly[0] * 2.0
+    return _stats.rolling_hurst(np.asarray(ts, dtype=np.float64), int(window), int(min_lag), int(max_lag))
+
+
+@staticmethod
+def rolling_ols_beta(x, y, window: int):
+    """Causal O(n) rolling OLS slope and intercept y = beta * x + alpha (native C++)."""
+    from C2Py import stats as _stats
+
+    return _stats.rolling_ols_beta(
+        np.asarray(x, dtype=np.float64),
+        np.asarray(y, dtype=np.float64),
+        int(window),
+    )
 
 @staticmethod
 def findOutliers(ts: pd.Series,

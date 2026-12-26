@@ -16,6 +16,7 @@ pybind11_add_module(_quant_core MODULE
     C2Py/bindings.cpp
     PathSignatures/p_metric.cpp
     Filtering/KalmanFilter/kalman_core.cpp
+    DataAnalysis/stats_core.cpp
 )
 
 target_include_directories(_quant_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <stdexcept>
 
+#include "DataAnalysis/stats_core.h"
 #include "Filtering/KalmanFilter/kalman_core.h"
 #include "PathSignatures/p_metric.h"
 
@@ -335,5 +336,100 @@ PYBIND11_MODULE(_quant_core, m) {
         py::arg("init_mean") = py::none(),
         py::arg("init_cov") = py::none(),
         "Run exact 2D pairs Kalman filter returning means, covs, innovations, innovation_vars, and log_likelihood."
+    );
+
+    auto st = m.def_submodule("stats", "Native C++17 statistical & cross-sectional kernels.");
+    st.def(
+        "hurst_exponent",
+        [](const FloatArray& x, std::size_t min_lag, std::size_t max_lag) {
+            const py::buffer_info info = x.request();
+            if (info.ndim != 1) {
+                throw std::invalid_argument("Expected a 1D array for x");
+            }
+            const auto* ptr = static_cast<const double*>(info.ptr);
+            const auto n = static_cast<std::size_t>(info.shape[0]);
+            py::gil_scoped_release release;
+            return quant_stats::hurst_exponent(ptr, n, min_lag, max_lag);
+        },
+        py::arg("x"),
+        py::arg("min_lag") = 2,
+        py::arg("max_lag") = 100,
+        "Estimate Hurst exponent via lagged-difference scaling (GIL released)."
+    );
+    st.def(
+        "rolling_hurst",
+        [](const FloatArray& x, std::size_t window, std::size_t min_lag, std::size_t max_lag) {
+            const py::buffer_info info = x.request();
+            if (info.ndim != 1) {
+                throw std::invalid_argument("Expected a 1D array for x");
+            }
+            const auto n = static_cast<std::size_t>(info.shape[0]);
+            const auto* ptr = static_cast<const double*>(info.ptr);
+            py::array_t<double> out(static_cast<py::ssize_t>(n));
+            auto* out_ptr = static_cast<double*>(out.request().ptr);
+            {
+                py::gil_scoped_release release;
+                quant_stats::rolling_hurst(ptr, n, window, min_lag, max_lag, out_ptr);
+            }
+            return out;
+        },
+        py::arg("x"),
+        py::arg("window"),
+        py::arg("min_lag") = 2,
+        py::arg("max_lag") = 20,
+        "Causal rolling Hurst exponent over trailing windows (GIL released)."
+    );
+    st.def(
+        "pairwise_beta_corr",
+        [](const FloatArray& returns, std::size_t min_obs) {
+            const py::buffer_info info = returns.request();
+            if (info.ndim != 2) {
+                throw std::invalid_argument("Expected a 2D (T, N) array for returns");
+            }
+            const auto T = static_cast<std::size_t>(info.shape[0]);
+            const auto N = static_cast<std::size_t>(info.shape[1]);
+            const auto* ptr = static_cast<const double*>(info.ptr);
+            py::array_t<double> beta({static_cast<py::ssize_t>(N), static_cast<py::ssize_t>(N)});
+            py::array_t<double> corr({static_cast<py::ssize_t>(N), static_cast<py::ssize_t>(N)});
+            auto* b_ptr = static_cast<double*>(beta.request().ptr);
+            auto* c_ptr = static_cast<double*>(corr.request().ptr);
+            {
+                py::gil_scoped_release release;
+                quant_stats::pairwise_beta_corr(ptr, T, N, min_obs, b_ptr, c_ptr);
+            }
+            return py::make_tuple(beta, corr);
+        },
+        py::arg("returns"),
+        py::arg("min_obs") = 2,
+        "Compute pairwise (N, N) beta and Pearson correlation matrices with NaN masking (GIL released)."
+    );
+    st.def(
+        "rolling_ols_beta",
+        [](const FloatArray& x, const FloatArray& y, std::size_t window) {
+            const py::buffer_info x_info = x.request();
+            const py::buffer_info y_info = y.request();
+            if (x_info.ndim != 1 || y_info.ndim != 1) {
+                throw std::invalid_argument("Expected 1D arrays for x and y");
+            }
+            if (x_info.shape[0] != y_info.shape[0]) {
+                throw std::invalid_argument("x and y must have the same length");
+            }
+            const auto n = static_cast<std::size_t>(x_info.shape[0]);
+            const auto* x_ptr = static_cast<const double*>(x_info.ptr);
+            const auto* y_ptr = static_cast<const double*>(y_info.ptr);
+            py::array_t<double> beta(static_cast<py::ssize_t>(n));
+            py::array_t<double> alpha(static_cast<py::ssize_t>(n));
+            auto* b_ptr = static_cast<double*>(beta.request().ptr);
+            auto* a_ptr = static_cast<double*>(alpha.request().ptr);
+            {
+                py::gil_scoped_release release;
+                quant_stats::rolling_ols_beta(x_ptr, y_ptr, n, window, b_ptr, a_ptr);
+            }
+            return py::make_tuple(beta, alpha);
+        },
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("window"),
+        "Causal O(n) rolling OLS slope and intercept with shifted Welford precision (GIL released)."
     );
 }
