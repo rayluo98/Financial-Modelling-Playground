@@ -1,6 +1,7 @@
 # Secrets & API credentials
 *ApiKey.txt
 *api_key*
+mysql-init.txt
 .env
 .env.*
 tokens.json
