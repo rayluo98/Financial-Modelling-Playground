@@ -1,0 +1,575 @@
+"""DuckDB + Hive-partitioned Parquet analytical data lake.
+
+Layout (coarsely partitioned by time to avoid SMB small-file overhead):
+- ``market_bars/timespan={day|hour|minute}/adjusted={true|false}/year={YYYY}/[month={MM}/]part.parquet``
+  (monthly sub-partitioning only for ``minute`` bars)
+- ``etf_constituents/composite_ticker={ETF}/year={YYYY}/part.parquet``
+- ``etf_nav_flows/year={YYYY}/part.parquet``
+- ``shares_outstanding/year={YYYY}/part.parquet``
+- ``econ_calendar/year={YYYY}/part.parquet``
+- ``security_master/part.parquet``
+
+All writes deduplicate on natural keys, sort rows for Parquet row-group pruning,
+compress with ZSTD (explicit ``row_group_size=250_000`` for bounded C++ Arrow
+streaming), and swap atomically via ``os.replace``.
+
+For low-latency C++ event-driven replay, ``export_replay_feather`` extracts a
+slice sorted strictly by ``(ts, ticker)`` into a local SSD Feather v2 (Arrow IPC)
+file suitable for zero-copy ``mmap``.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+import duckdb
+import pandas as pd
+import pyarrow as pa
+import pyarrow.feather as pa_feather
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_LOCAL_LAKE_PATH = Path("./_datalake")
+DEFAULT_ROW_GROUP_SIZE = 250_000
+
+DATASETS = (
+    "market_bars",
+    "etf_constituents",
+    "etf_nav_flows",
+    "shares_outstanding",
+    "econ_calendar",
+    "security_master",
+)
+
+
+def resolve_lake_root(root_dir: Optional[str | Path] = None) -> Path:
+    """Resolve data lake root: explicit arg -> QUANT_DATA_LAKE_DIR -> QUANT_NAS_ROOT/datalake -> ./_datalake."""
+    if root_dir is not None:
+        return Path(root_dir)
+    env_dir = os.environ.get("QUANT_DATA_LAKE_DIR")
+    if env_dir:
+        return Path(env_dir)
+    for env_var in ("QUANT_NAS_ROOT", "QUANT_STORAGE_ROOT"):
+        env_root = os.environ.get(env_var)
+        if env_root:
+            return Path(env_root) / "datalake"
+    return DEFAULT_LOCAL_LAKE_PATH
+
+
+class DataLake:
+    """Hybrid analytical tier: Hive-partitioned Parquet queried via DuckDB SQL."""
+
+    def __init__(
+        self,
+        root_dir: Optional[str | Path] = None,
+        row_group_size: int = DEFAULT_ROW_GROUP_SIZE,
+    ) -> None:
+        self.root = resolve_lake_root(root_dir)
+        self.row_group_size = row_group_size
+        self._con: Optional[duckdb.DuckDBPyConnection] = None
+
+    @property
+    def connection(self) -> duckdb.DuckDBPyConnection:
+        if self._con is None:
+            self._con = duckdb.connect(database=":memory:")
+        return self._con
+
+    def close(self) -> None:
+        if self._con is not None:
+            self._con.close()
+            self._con = None
+
+    def __enter__(self) -> "DataLake":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Atomic dedup-on-write helpers
+    # ------------------------------------------------------------------
+    def _write_partition(
+        self,
+        target_path: Path,
+        new_df: pd.DataFrame,
+        dedup_keys: list[str],
+        sort_cols: list[str],
+    ) -> Path:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        if target_path.is_file():
+            existing_df = pd.read_parquet(target_path)
+            combined = pd.concat([existing_df, new_df], ignore_index=True)
+        else:
+            combined = new_df.copy()
+
+        combined = combined.drop_duplicates(subset=dedup_keys, keep="last")
+        valid_sort_cols = [c for c in sort_cols if c in combined.columns]
+        if valid_sort_cols:
+            combined = combined.sort_values(valid_sort_cols).reset_index(drop=True)
+
+        tmp_path = target_path.with_suffix(".parquet.tmp")
+        combined.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            compression="zstd",
+            row_group_size=self.row_group_size,
+            index=False,
+        )
+        os.replace(tmp_path, target_path)
+        logger.info("Wrote partition %s (%d rows)", target_path, len(combined))
+        return target_path
+
+    def write_bars(
+        self,
+        df: pd.DataFrame,
+        timespan: str = "day",
+        adjusted: bool = False,
+    ) -> list[Path]:
+        """Write OHLCV bars to ``market_bars/timespan={ts}/adjusted={bool}/year={YYYY}[/month={MM}]/part.parquet``."""
+        if df.empty:
+            return []
+        work = df.copy()
+        if "ts" not in work.columns:
+            if "timestamp" in work.columns:
+                if pd.api.types.is_numeric_dtype(work["timestamp"]):
+                    work["ts"] = pd.to_datetime(work["timestamp"], unit="ms", utc=True)
+                else:
+                    work["ts"] = pd.to_datetime(work["timestamp"], utc=True)
+            else:
+                raise ValueError("write_bars requires a 'ts' (or 'timestamp') column.")
+        else:
+            work["ts"] = pd.to_datetime(work["ts"], utc=True)
+
+        if "ticker" not in work.columns:
+            raise ValueError("write_bars requires a 'ticker' column.")
+        work["ticker"] = work["ticker"].astype(str).str.upper()
+
+        adj_tag = "true" if adjusted else "false"
+        base_dir = self.root / "market_bars" / f"timespan={timespan}" / f"adjusted={adj_tag}"
+
+        written: list[Path] = []
+        work["_year"] = work["ts"].dt.year
+        if timespan == "minute":
+            work["_month"] = work["ts"].dt.month
+            for (year, month), chunk in work.groupby(["_year", "_month"], sort=True):
+                part_path = base_dir / f"year={int(year)}" / f"month={int(month):02d}" / "part.parquet"
+                payload = chunk.drop(columns=["_year", "_month"])
+                written.append(
+                    self._write_partition(part_path, payload, ["ticker", "ts"], ["ticker", "ts"])
+                )
+        else:
+            for year, chunk in work.groupby("_year", sort=True):
+                part_path = base_dir / f"year={int(year)}" / "part.parquet"
+                payload = chunk.drop(columns=["_year"])
+                written.append(
+                    self._write_partition(part_path, payload, ["ticker", "ts"], ["ticker", "ts"])
+                )
+        return written
+
+    def write_etf_constituents(self, df: pd.DataFrame) -> list[Path]:
+        """Write ETF holdings to ``etf_constituents/composite_ticker={ETF}/year={YYYY}/part.parquet``."""
+        if df.empty:
+            return []
+        required = ("composite_ticker", "effective_date", "constituent_ticker")
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(f"write_etf_constituents missing required column(s): {missing}")
+
+        work = df.copy()
+        work["composite_ticker"] = work["composite_ticker"].astype(str).str.upper()
+        work["constituent_ticker"] = work["constituent_ticker"].astype(str).str.upper()
+        eff_dt = pd.to_datetime(work["effective_date"])
+        work["effective_date"] = eff_dt.dt.strftime("%Y-%m-%d")
+        work["_year"] = eff_dt.dt.year
+
+        written: list[Path] = []
+        for (etf, year), chunk in work.groupby(["composite_ticker", "_year"], sort=True):
+            part_path = (
+                self.root
+                / "etf_constituents"
+                / f"composite_ticker={etf}"
+                / f"year={int(year)}"
+                / "part.parquet"
+            )
+            payload = chunk.drop(columns=["_year"])
+            written.append(
+                self._write_partition(
+                    part_path,
+                    payload,
+                    ["composite_ticker", "effective_date", "constituent_ticker"],
+                    ["effective_date", "constituent_ticker"],
+                )
+            )
+        return written
+
+    def write_etf_nav_flows(self, df: pd.DataFrame) -> list[Path]:
+        """Write daily ETF NAV/flows to ``etf_nav_flows/year={YYYY}/part.parquet``."""
+        if df.empty:
+            return []
+        required = ("composite_ticker", "effective_date")
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(f"write_etf_nav_flows missing required column(s): {missing}")
+
+        work = df.copy()
+        work["composite_ticker"] = work["composite_ticker"].astype(str).str.upper()
+        eff_dt = pd.to_datetime(work["effective_date"])
+        work["effective_date"] = eff_dt.dt.strftime("%Y-%m-%d")
+        work["_year"] = eff_dt.dt.year
+
+        written: list[Path] = []
+        for year, chunk in work.groupby("_year", sort=True):
+            part_path = self.root / "etf_nav_flows" / f"year={int(year)}" / "part.parquet"
+            payload = chunk.drop(columns=["_year"])
+            written.append(
+                self._write_partition(
+                    part_path,
+                    payload,
+                    ["composite_ticker", "effective_date"],
+                    ["composite_ticker", "effective_date"],
+                )
+            )
+        return written
+
+    def write_shares_outstanding(self, df: pd.DataFrame) -> list[Path]:
+        """Write daily shares outstanding to ``shares_outstanding/year={YYYY}/part.parquet``."""
+        if df.empty:
+            return []
+        work = df.copy()
+        if "ticker" not in work.columns:
+            raise ValueError("write_shares_outstanding requires a 'ticker' column.")
+        if "effective_date" not in work.columns:
+            if "Timestamp" in work.columns:
+                work = work.rename(columns={"Timestamp": "effective_date"})
+            else:
+                raise ValueError("write_shares_outstanding requires 'effective_date' (or 'Timestamp').")
+        if "shares_outstanding" not in work.columns:
+            if "Static" in work.columns:
+                work = work.rename(columns={"Static": "shares_outstanding"})
+            else:
+                raise ValueError("write_shares_outstanding requires 'shares_outstanding' (or 'Static').")
+
+        work["ticker"] = work["ticker"].astype(str).str.upper()
+        eff_dt = pd.to_datetime(work["effective_date"])
+        work["effective_date"] = eff_dt.dt.strftime("%Y-%m-%d")
+        work["shares_outstanding"] = pd.to_numeric(work["shares_outstanding"], errors="coerce")
+        work["_year"] = eff_dt.dt.year
+
+        written: list[Path] = []
+        for year, chunk in work.groupby("_year", sort=True):
+            part_path = self.root / "shares_outstanding" / f"year={int(year)}" / "part.parquet"
+            payload = chunk.drop(columns=["_year"])
+            written.append(
+                self._write_partition(
+                    part_path,
+                    payload,
+                    ["ticker", "effective_date"],
+                    ["ticker", "effective_date"],
+                )
+            )
+        return written
+
+    def write_econ_calendar(self, df: pd.DataFrame) -> list[Path]:
+        """Write economic calendar events to ``econ_calendar/year={YYYY}/part.parquet``."""
+        if df.empty:
+            return []
+        required = ("event_ts", "country", "event_name")
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(f"write_econ_calendar missing required column(s): {missing}")
+
+        work = df.copy()
+        work["event_ts"] = pd.to_datetime(work["event_ts"], utc=True)
+        work["country"] = work["country"].astype(str)
+        work["event_name"] = work["event_name"].astype(str)
+        work["_year"] = work["event_ts"].dt.year
+
+        written: list[Path] = []
+        for year, chunk in work.groupby("_year", sort=True):
+            part_path = self.root / "econ_calendar" / f"year={int(year)}" / "part.parquet"
+            payload = chunk.drop(columns=["_year"])
+            written.append(
+                self._write_partition(
+                    part_path,
+                    payload,
+                    ["event_ts", "country", "event_name"],
+                    ["event_ts", "country", "event_name"],
+                )
+            )
+        return written
+
+    def write_security_master(self, df: pd.DataFrame) -> Path:
+        """Write reference security master mirror to ``security_master/part.parquet``."""
+        if df.empty:
+            raise ValueError("Cannot write empty security_master DataFrame.")
+        if "ticker" not in df.columns:
+            raise ValueError("write_security_master requires a 'ticker' column.")
+        work = df.copy()
+        work["ticker"] = work["ticker"].astype(str).str.upper()
+        part_path = self.root / "security_master" / "part.parquet"
+        return self._write_partition(part_path, work, ["ticker"], ["ticker"])
+
+    # ------------------------------------------------------------------
+    # C++ Arrow IPC / Feather v2 local replay exporter
+    # ------------------------------------------------------------------
+    def export_replay_feather(
+        self,
+        out_path: str | Path,
+        tickers: Optional[list[str]] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        timespan: str = "minute",
+        adjusted: bool = True,
+        columns: Optional[list[str]] = None,
+        compression: str = "uncompressed",
+    ) -> Path:
+        """Export a chronological ``(ts, ticker)``-sorted Feather v2 file for C++ Arrow ``mmap`` replay."""
+        df = self.read_bars(
+            tickers=tickers,
+            start=start,
+            end=end,
+            timespan=timespan,
+            adjusted=adjusted,
+        )
+        if df.empty:
+            raise ValueError("No matching bars found for Feather replay export.")
+
+        sort_cols = [c for c in ("ts", "ticker") if c in df.columns]
+        if sort_cols:
+            df = df.sort_values(sort_cols).reset_index(drop=True)
+
+        if columns is not None:
+            missing = [c for c in columns if c not in df.columns]
+            if missing:
+                raise ValueError(f"Requested replay column(s) missing from bars: {missing}")
+            df = df[columns]
+
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        pa_feather.write_feather(table, tmp_path, compression=compression)
+        os.replace(tmp_path, dest)
+        logger.info("Exported %d replay rows to %s (compression=%s)", len(df), dest, compression)
+        return dest
+
+    # ------------------------------------------------------------------
+    # DuckDB SQL query helpers
+    # ------------------------------------------------------------------
+    def _dataset_files(self, dataset: str) -> list[Path]:
+        dataset_dir = self.root / dataset
+        if not dataset_dir.is_dir():
+            return []
+        return sorted(dataset_dir.rglob("*.parquet"))
+
+    @staticmethod
+    def _sql_file_list(files: list[Path]) -> str:
+        quoted = []
+        for path in files:
+            posix = path.resolve().as_posix().replace("'", "''")
+            quoted.append(f"'{posix}'")
+        return "[" + ", ".join(quoted) + "]"
+
+    def _register_views(self, datasets: Optional[Iterable[str]] = None) -> set[str]:
+        con = self.connection
+        available: set[str] = set()
+        target_datasets = datasets if datasets is not None else DATASETS
+        for dataset in target_datasets:
+            dataset_dir = self.root / dataset
+            files = self._dataset_files(dataset)
+            if not files:
+                con.execute(f"DROP VIEW IF EXISTS {dataset}")
+                continue
+            # Group files by Hive partition key signature so mixed depths
+            # (e.g. day/hour without month= vs. minute with month=) union cleanly.
+            grouped: dict[tuple[str, ...], list[Path]] = {}
+            for path in files:
+                rel_parts = path.relative_to(dataset_dir).parts[:-1]
+                sig = tuple(p.split("=", 1)[0] for p in rel_parts if "=" in p)
+                grouped.setdefault(sig, []).append(path)
+            selects = [
+                f"SELECT * FROM read_parquet({self._sql_file_list(grouped[sig])}, hive_partitioning=true, union_by_name=true)"
+                for sig in sorted(grouped)
+            ]
+            view_sql = " UNION ALL BY NAME ".join(selects)
+            con.execute(f"CREATE OR REPLACE VIEW {dataset} AS {view_sql}")
+            available.add(dataset)
+        return available
+
+    def query(self, sql: str, params: Optional[list[Any]] = None) -> pd.DataFrame:
+        """Execute a parameterized DuckDB SQL query across lake views."""
+        self._register_views()
+        return self.connection.execute(sql, params or []).df()
+
+    def read_bars(
+        self,
+        tickers: Optional[list[str]] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        timespan: str = "day",
+        adjusted: Optional[bool] = None,
+    ) -> pd.DataFrame:
+        """Query OHLCV bars filtered by timespan, adjusted flag, tickers, and UTC range."""
+        ts_dir = self.root / "market_bars" / f"timespan={timespan}"
+        if adjusted is not None:
+            ts_dir = ts_dir / f"adjusted={'true' if adjusted else 'false'}"
+        files = sorted(ts_dir.rglob("*.parquet")) if ts_dir.is_dir() else []
+        if not files:
+            return pd.DataFrame()
+
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if tickers:
+            upper_tickers = [t.upper() for t in tickers]
+            placeholders = ", ".join(["?"] * len(upper_tickers))
+            clauses.append(f"ticker IN ({placeholders})")
+            params.extend(upper_tickers)
+        if start is not None:
+            clauses.append("ts >= CAST(? AS TIMESTAMPTZ)")
+            params.append(start)
+        if end is not None:
+            clauses.append("ts <= CAST(? AS TIMESTAMPTZ)")
+            params.append(end)
+
+        file_list = self._sql_file_list(files)
+        where_sql = " AND ".join(clauses)
+        sql = (
+            f"SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true) "
+            f"WHERE {where_sql} ORDER BY ticker, ts"
+        )
+        return self.connection.execute(sql, params).df()
+
+    def read_etf_constituents(
+        self,
+        composite_ticker: str,
+        effective_date: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Read ETF constituents for a specific date or the latest available date."""
+        etf = composite_ticker.upper()
+        etf_dir = self.root / "etf_constituents" / f"composite_ticker={etf}"
+        files = sorted(etf_dir.rglob("*.parquet")) if etf_dir.is_dir() else []
+        if not files:
+            return pd.DataFrame()
+
+        file_list = self._sql_file_list(files)
+        if effective_date is not None:
+            sql = (
+                f"SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true) "
+                "WHERE effective_date = ? ORDER BY constituent_ticker"
+            )
+            return self.connection.execute(sql, [effective_date]).df()
+
+        sql = (
+            f"WITH src AS (SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true)) "
+            "SELECT * FROM src WHERE effective_date = (SELECT MAX(effective_date) FROM src) "
+            "ORDER BY constituent_ticker"
+        )
+        return self.connection.execute(sql).df()
+
+    def read_etf_nav_flows(
+        self,
+        composite_ticker: str,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Read daily ETF NAV/flow series for an ETF and optional date window."""
+        if not self._dataset_files("etf_nav_flows"):
+            return pd.DataFrame()
+        self._register_views(datasets=("etf_nav_flows",))
+
+        clauses = ["composite_ticker = ?"]
+        params: list[Any] = [composite_ticker.upper()]
+        if start is not None:
+            clauses.append("effective_date >= ?")
+            params.append(start)
+        if end is not None:
+            clauses.append("effective_date <= ?")
+            params.append(end)
+
+        where_sql = " AND ".join(clauses)
+        sql = f"SELECT * FROM etf_nav_flows WHERE {where_sql} ORDER BY effective_date"
+        return self.connection.execute(sql, params).df()
+
+    def read_shares_outstanding(
+        self,
+        tickers: Optional[list[str]] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Read daily shares outstanding filtered by ticker and date range."""
+        if not self._dataset_files("shares_outstanding"):
+            return pd.DataFrame()
+        self._register_views(datasets=("shares_outstanding",))
+
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if tickers:
+            upper_tickers = [t.upper() for t in tickers]
+            placeholders = ", ".join(["?"] * len(upper_tickers))
+            clauses.append(f"ticker IN ({placeholders})")
+            params.extend(upper_tickers)
+        if start is not None:
+            clauses.append("effective_date >= ?")
+            params.append(start)
+        if end is not None:
+            clauses.append("effective_date <= ?")
+            params.append(end)
+
+        where_sql = " AND ".join(clauses)
+        sql = f"SELECT * FROM shares_outstanding WHERE {where_sql} ORDER BY ticker, effective_date"
+        return self.connection.execute(sql, params).df()
+
+    def read_econ_calendar(
+        self,
+        countries: Optional[list[str]] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Read economic calendar events filtered by country and UTC timestamp range."""
+        if not self._dataset_files("econ_calendar"):
+            return pd.DataFrame()
+        self._register_views(datasets=("econ_calendar",))
+
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if countries:
+            placeholders = ", ".join(["?"] * len(countries))
+            clauses.append(f"country IN ({placeholders})")
+            params.extend(countries)
+        if start is not None:
+            clauses.append("event_ts >= CAST(? AS TIMESTAMPTZ)")
+            params.append(start)
+        if end is not None:
+            clauses.append("event_ts <= CAST(? AS TIMESTAMPTZ)")
+            params.append(end)
+
+        where_sql = " AND ".join(clauses)
+        sql = f"SELECT * FROM econ_calendar WHERE {where_sql} ORDER BY event_ts, country, event_name"
+        return self.connection.execute(sql, params).df()
+
+    def read_security_master(
+        self,
+        tickers: Optional[list[str]] = None,
+    ) -> pd.DataFrame:
+        """Read the security master Parquet mirror."""
+        if not self._dataset_files("security_master"):
+            return pd.DataFrame()
+        self._register_views(datasets=("security_master",))
+
+        if tickers:
+            upper_tickers = [t.upper() for t in tickers]
+            placeholders = ", ".join(["?"] * len(upper_tickers))
+            sql = f"SELECT * FROM security_master WHERE ticker IN ({placeholders}) ORDER BY ticker"
+            return self.connection.execute(sql, upper_tickers).df()
+        return self.connection.execute("SELECT * FROM security_master ORDER BY ticker").df()
+
+
+__all__ = [
+    "DATASETS",
+    "DEFAULT_ROW_GROUP_SIZE",
+    "DataLake",
+    "resolve_lake_root",
+]

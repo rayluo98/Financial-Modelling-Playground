@@ -11,9 +11,11 @@ import datetime as dt
 import yfinance as yf
 import logging
 import itertools
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(r'C:\Users\raymo\OneDrive\Desktop\Playground\Financial-Modelling-Playground\Quant_Trading'))
-from ReferentialData import polygonData
+from configLoader import StorageConfig
+from ReferentialData.dataStore import open_data_store
+from ReferentialData.massiveData import MassiveAPI
 
 def estimate_coef(x, y):
     # number of observations/points
@@ -111,91 +113,63 @@ def main():
     start_dt = "2020-01-01"
     ## Frequency
     freq = "day"
-    ### root folder
-    root_dir = r'C:\Users\raymo\OneDrive\Desktop\Playground\Financial-Modelling-Playground\Quant_Trading\Histo'
-    savDir=r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache\Beta_Callibration'#'D:\DB_feed\AggData'
-    override=True
+    cfg = StorageConfig.from_env()
+    repo_root = Path(__file__).resolve().parent.parent
+    histo_dir = repo_root / "Histo"
+    sav_dir = cfg.derived_dir / "beta_calibration"
+    sav_dir.mkdir(parents=True, exist_ok=True)
     bm_ticker = "^FTW5000"
-    Client = polygonData.PolygonAPI()
-    # Tickers to Load
-    _tickers = list(pd.read_csv(os.path.join(root_dir, 'clean_names.csv'))['0'])
-    # df = pd.read_csv(os.path.join(root_dir, 'tickers.csv'))
-    # _tickers = list(df[df.columns[0]])
-    
+    _tickers = list(pd.read_csv(histo_dir / "clean_names.csv")["0"])
+
     ## extract benchmark data 
     yf_res = yf.Ticker(bm_ticker)
-    info = yf_res.info
-    # get historical market data
-    hist = yf_res.history(interval="1D", period='5y').rename(columns={'Close':bm_ticker})
+    hist = yf_res.history(interval="1D", period="5y").rename(columns={"Close": bm_ticker})
     hist = hist.tz_localize(None)
-    #hist.index = hist.index.normalize()
-    bm_data = hist[[bm_ticker]]
-
-    # bm_data = pd.DataFrame(Client.getData(bm_ticker, 1, 
-    #                 freq, 
-    #                 start_dt, 
-    #                 end_dt, 
-    #                 50000))
-    # bm_data['timestamp'] = pd.to_datetime(bm_data['timestamp'], unit='ms').dt.normalize()
-    # bm_data = bm_data.set_index("timestamp")[["close"]].rename(columns={"close":bm_ticker})
+    bm_data = hist[[bm_ticker]].copy()
     bm_data[bm_ticker] = np.log(bm_data[bm_ticker]) - np.log(bm_data[bm_ticker].shift(1))
     bm_data = bm_data[1:]
-    # save_format = "{0}_{1}_{2}".format(ticker,
-    #             from_.replace("-",""),
-    #             to_.replace("-",""))
-    save_format = "{0}_{1}".format(bm_ticker, "histo")
-    polygonData.PolygonAPI._saveData(bm_data, 
-                            bm_ticker, save_format,
-                            savDir)
-    
-    beta_res = {}
 
+    beta_res = {}
     betaFactory = BetaCovFactory(bm_data, parallel=True)
 
-    ## preload data
-    Client.getPrices(tickers=_tickers, _parallel = True,
-                     timespan=freq, override=override, logDir=savDir)
-    ##
+    # Load daily bars via unified MarketDataStore (local Parquet or remote HTTP API)
+    bars_df = pd.DataFrame()
+    with open_data_store() as store:
+        bars_df = store.read_bars(tickers=_tickers, start=start_dt, end=end_dt, timespan=freq)
+
+    bars_by_ticker: dict[str, pd.DataFrame] = {}
+    if not bars_df.empty:
+        for tkr, grp in bars_df.groupby("ticker"):
+            bars_by_ticker[tkr] = grp.sort_values("ts")
+
+    # Fallback to MassiveAPI only for missing tickers
+    missing_tickers = [t for t in _tickers if t != bm_ticker and t not in bars_by_ticker]
+    if missing_tickers:
+        client = MassiveAPI()
+        for ticker in missing_tickers:
+            raw = client.getData(ticker, 1, freq, start_dt, end_dt)
+            if not raw:
+                continue
+            tmp_df = pd.DataFrame(raw)
+            tmp_df["ts"] = pd.to_datetime(tmp_df["timestamp"], unit="ms", utc=True)
+            bars_by_ticker[ticker] = tmp_df.sort_values("ts")
 
     for ticker in _tickers:
-        loaded = False
-        if ticker == bm_ticker:
+        if ticker == bm_ticker or ticker not in bars_by_ticker:
             continue
-            
-        save_format = "{0}_{1}".format(ticker, "histo")
-        if not override and os.path.exists(os.path.join(savDir, ticker)):
-            try:
-                temp = pd.read_csv(os.path.join(savDir, ticker, 
-                                            save_format+".csv"))
-                loaded = True
-            except:
-                logging.info("{0} failed to load...".format(ticker))
-                continue
-        elif override or not loaded:
-            temp = pd.DataFrame(Client.getData(ticker, 1, 
-                        freq, 
-                        start_dt, 
-                        end_dt))
-            if (len(temp) == 0):
-                continue
-            polygonData.PolygonAPI._saveData(temp, 
-                            ticker, save_format,
-                            savDir)
-            loaded = True
-            # truncate ticker 
-        if loaded:
-            temp['timestamp'] = pd.to_datetime(temp['timestamp'], unit='ms').dt.normalize()
-            temp = temp.set_index("timestamp")[["close"]].rename(columns={"close":ticker})
-            temp[ticker] = np.log(temp[ticker]) - np.log(temp[ticker].shift(1))
-            temp = temp[1:]
-            beta_res[ticker] = betaFactory.calculateBeta(temp)
-            betaFactory.joinUniverse(temp)
-    pd.DataFrame(beta_res.items(), columns=['Ticker', 'Beta']).to_csv(os.path.join(savDir, "{0}_beta.csv".format(bm_ticker)))
-    ### calculate pairwise beta
+        temp = bars_by_ticker[ticker].copy()
+        temp["ts"] = pd.to_datetime(temp["ts"]).dt.tz_localize(None).dt.normalize()
+        temp = temp.set_index("ts")[["close"]].rename(columns={"close": ticker})
+        temp[ticker] = np.log(temp[ticker]) - np.log(temp[ticker].shift(1))
+        temp = temp[1:]
+        beta_res[ticker] = betaFactory.calculateBeta(temp)
+        betaFactory.joinUniverse(temp)
+
+    pd.DataFrame(beta_res.items(), columns=["Ticker", "Beta"]).to_csv(sav_dir / f"{bm_ticker}_beta.csv")
     betaPairs, corrPairs = betaFactory.calcBetaFromUniverse()
-    pd.DataFrame(betaPairs.items(), columns=['Ticker Pair', "Cross Beta"]).to_csv(os.path.join(savDir, "{0}_beta.csv".format("pairwise")))
-    pd.DataFrame(corrPairs.items(), columns=['Ticker Pair', "Cross Correlation"]).to_csv(os.path.join(savDir, "{0}_corr.csv".format("pairwise")))
-    return pd.DataFrame(beta_res.items(), columns=['Ticker', 'Beta'])
+    pd.DataFrame(betaPairs.items(), columns=["Ticker Pair", "Cross Beta"]).to_csv(sav_dir / "pairwise_beta.csv")
+    pd.DataFrame(corrPairs.items(), columns=["Ticker Pair", "Cross Correlation"]).to_csv(sav_dir / "pairwise_corr.csv")
+    return pd.DataFrame(beta_res.items(), columns=["Ticker", "Beta"])
 
 if __name__=="__main__":
     logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s: %(message)s',

@@ -1,87 +1,97 @@
-# Module Imports
-import mariadb
-import sys
-from sqlConnection import sqlConnection
-import logging 
+"""MariaDB wrapper built on :class:`ReferentialData.sqlConnection.SQLConnection`.
 
-class mariaDB(sqlConnection):
-    def __init__(self, DBNAME: str="Histo", 
-                 argEng: str="mariadb+mariadbconnector",
-                 connector = mariadb):
-        # Creating connection object
-        ### argEng = mariadb+mariadbconnector
-        super().__init__(DBNAME, argEng, connector)
-        # self.cursor = None
-        # try:
-        #     self.mydb = mariadb.connect(
-        #         user=self.database_username,
-        #         password=self.database_password,
-        #         host=self.database_ip,
-        #         database=self.DBNAME
-        #     )
-        #     self.cursor = self.mydb.cursor() 
-        # except mariadb.Error as e:
-        #     print(f"Error connecting to MariaDB Platform: {e}")
-        #     sys.exit(1)        
+Uses environment-driven configuration (``MARIADB_HOST``, ``MARIADB_PORT``,
+``MARIADB_USER``, ``MARIADB_PASSWORD``, ``MARIADB_DATABASE``, ``MARIADB_DRIVER``)
+so switching from ``localhost`` to a NAS MariaDB instance (e.g., ``<NAS_IP>``)
+requires only an environment variable change.
+"""
 
-        #DEPRECATED
-    def create_db_from_cursor(self, cursor, DB_NAME:str):
-        super().create_db_from_cursor(cursor, DB_NAME)
+from __future__ import annotations
 
-    ### DEPRECATED
-    def create_database(self, DB_NAME:str):
-        super().create_database(DB_NAME)
+import argparse
+import dataclasses
+import logging
+from typing import Optional
 
-    ### DEPRECATED
-    def _HistoToTable(self, data:dict, attr:str):
-        super()._HistoToTable(data, attr)
-        
-def main():
-    test = mariaDB("LE_HISTO")
-    from ReferentialData.polygonData import PolygonAPI
-    import pickle
-    import os
-    ## End Date
-    end_dt = "2025-02-20"
-    ## Start date
-    start_dt = "2020-01-20"
-    # Loading "pairs trade" buckets
-    DIR = r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache'
-    COR_DIR = r'\Users\raymo\OneDrive\Desktop\Playground\Financial-Modelling-Playground\Quant_Trading\Clustering'
-    with open(os.path.join(COR_DIR, "correlation_buckets_no_shorts.pkl"), "rb") as file:
-        BUCKETS = pickle.load(file)
-    # Concatenating dictionary value lists
-    UNIVERSE=[]
-    for i in list(BUCKETS.values()):
-        UNIVERSE.extend(i)
+import pandas as pd
+import sqlalchemy as sa
+from sqlalchemy.exc import SQLAlchemyError
 
-    colnames = ["Close", "Volume"]
-    DataLoader = PolygonAPI()
-    MID_LOADED = False
-    HIGH_LOADED = False
-    if not MID_LOADED:
-        mid_df = {}
-    if not HIGH_LOADED:
-        high_df = {}
-    ### loading in low frequency data
-    if len(mid_df) == 0:
-        mid_df, _ = DataLoader.getPrices(UNIVERSE, timespan= "day", from_ = start_dt, 
-                                        to_=end_dt,
-                                    logDir=DIR, _parallel=True)
-        MID_LOADED = True
+try:
+    from ReferentialData.sqlConnection import DBConfig, SQLConnection
+except ImportError:
+    from sqlConnection import DBConfig, SQLConnection
 
-    ### loading in high frequency data
-    if len(high_df) == 0:
-        high_df, _ = DataLoader.getPrices(UNIVERSE,from_ = start_dt, 
-                    
-                    
-                                        to_=end_dt, timespan="minute", logDir=DIR, _parallel=True)
-        HIGH_LOADED = True
-    test._DfHistoToTable(mid_df, attr = "day")
-    test._DfHistoToTable(high_df, attr = "minute")
+logger = logging.getLogger(__name__)
 
-if __name__=="__main__":
-    logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s: %(message)s',
-                        level=logging.INFO,
-                        datefmt="%H:%M:%S")
+
+class MariaDBConnection(SQLConnection):
+    """Domain-specific MariaDB connection for relational/reference tables."""
+
+    def __init__(
+        self,
+        database: Optional[str] = None,
+        config: Optional[DBConfig] = None,
+        url: Optional[str | sa.engine.URL] = None,
+        **kwargs,
+    ) -> None:
+        if url is not None:
+            super().__init__(config=config, url=url, **kwargs)
+            return
+
+        resolved_config = config or DBConfig.from_env()
+        if database is not None:
+            resolved_config = dataclasses.replace(resolved_config, database=database)
+        super().__init__(config=resolved_config, **kwargs)
+
+    def ping(self) -> bool:
+        """Return True if the database responds to ``SELECT 1``."""
+        try:
+            with self.engine.connect() as conn:
+                conn.execute(sa.text("SELECT 1"))
+            return True
+        except SQLAlchemyError as exc:
+            logger.warning("MariaDB ping failed (%s): %s", self.config.host, exc)
+            return False
+
+    def upsert_securities(self, df: pd.DataFrame, chunk_size: int = 1000) -> int:
+        return self.upsert_dataframe("security_master", df, chunk_size=chunk_size)
+
+    def upsert_splits(self, df: pd.DataFrame, chunk_size: int = 1000) -> int:
+        return self.upsert_dataframe("corporate_actions_splits", df, chunk_size=chunk_size)
+
+    def upsert_econ_calendar(self, df: pd.DataFrame, chunk_size: int = 1000) -> int:
+        return self.upsert_dataframe("econ_calendar", df, chunk_size=chunk_size)
+
+    def upsert_earnings_calendar(self, df: pd.DataFrame, chunk_size: int = 1000) -> int:
+        return self.upsert_dataframe("earnings_calendar", df, chunk_size=chunk_size)
+
+
+# Backward-compatible class name alias
+mariaDB = MariaDBConnection
+
+
+def main() -> None:
+    logging.basicConfig(
+        format="%(asctime)s - %(name)s - %(levelname)s: %(message)s",
+        level=logging.INFO,
+        datefmt="%H:%M:%S",
+    )
+    parser = argparse.ArgumentParser(description="MariaDB connection utility for quant_ref.")
+    parser.add_argument("--database", default=None, help="Override MARIADB_DATABASE")
+    parser.add_argument("--ping", action="store_true", help="Check connectivity with SELECT 1")
+    parser.add_argument("--init-schema", action="store_true", help="Create normalized tables if missing")
+    args = parser.parse_args()
+
+    with MariaDBConnection(database=args.database) as db:
+        if args.ping or not args.init_schema:
+            ok = db.ping()
+            logger.info("MariaDB ping (%s:%s/%s): %s", db.config.host, db.config.port, db.config.database, "OK" if ok else "FAILED")
+            if not ok and args.init_schema:
+                raise SystemExit(1)
+        if args.init_schema:
+            db.ensure_schema()
+
+
+if __name__ == "__main__":
     main()

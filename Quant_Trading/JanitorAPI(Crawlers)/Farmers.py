@@ -1,85 +1,103 @@
-from kafka import KafkaProducer as kp
-from bs4 import BeautifulSoup as bs
-import requests
-import time
-import re
-import mechanize
-import pandas as pd
-import CrawlerFactory
-import EarningsCalendarCrawler
+"""Kafka producer loop for TradingEconomics economic calendar events.
+
+Fixes from legacy script:
+- Moved KafkaProducer creation and ``while True:`` loop out of module import
+  scope into ``run_farmer()`` / ``main()`` so importing this module is safe.
+- Fixed parser mismatch (previously fetched ``/calendar`` and parsed it with
+  the earnings table scraper).
+"""
+
+import argparse
 import json
+import logging
+import time
+from typing import Optional
 
-# Kafka configuration
-bootstrap_servers = ['localhost:9092']
-topic = 'scraping-events'
+try:
+    from .CrawlerFactory import CrawlerBlockedError
+    from .EconCalendarCrawler import EconCalendarCrawler
+except ImportError:
+    from CrawlerFactory import CrawlerBlockedError
+    from EconCalendarCrawler import EconCalendarCrawler
 
-# Web scraper configuration
-product_url = 'https://tradingeconomics.com/calendar'
-headers = {'user-agent': 'Mozilla/5.0 (WIndows NT 10.0; Win64; x64; rv:87.0) Gecko/20100101 Firefox/87.0',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.5',
-    'Connection': 'keep-alive',
-    'Upgrade-Insecure-Requests': '1',
-    'Cache-Control': 'max-age=0',
-    }
-# Create Kafka producer
-producer = kp(bootstrap_servers=bootstrap_servers,
-            api_version=(0,11,5),
-            value_serializer=lambda x: json.dumps(x).encode('utf-8'))
+logger = logging.getLogger(__name__)
 
-def scrape_product_price():
-    # Make HTTP request to fetch the product page
-    cookiesJar = {'cal-custom-range':'2024-02-15|2024-02-16',
-                  'cal-timezone-offset':'-300',
-                  'calendar-importance':'3'}
-    response = requests.get(product_url, headers=headers,
-                            cookies=cookiesJar)
-    
-    def earningsEventScrapper(Response):
-        ### Manual Table Headers
-        headers = ["Company", "EPS", "Consensus",
-                    "Previous", "Revenue_Nominal","Consensus_Nominal", "Previous_Nominal"]
-        # Parse the HTML response
-        soup = bs(Response, 'html.parser')
-        # Extract Regex Identifiers
-        tableExtract = soup.find('table', 'table table-hover table-condensed table-stripped')
-        # The first tr contains the field names.
-        datasets = []
-        if tableExtract == None:
-            return pd.DataFrame()
-        for row in tableExtract.find_all("tr")[1:]:
-            temp = row.find_all("td")
-            temp = list(filter(lambda x: len(x.text.strip()) > 0, temp))
-            if (len(temp) < len(headers)):
-                continue
-            dataset = {"Country":row.get("data-country")} | \
-                    {"Ticker":row.get("data-symbol")} | \
-                    dict(zip(headers, (td.get_text().strip() 
-                                        for td in temp)))
-            datasets.append(dataset)
-        res = pd.DataFrame(datasets)
-        return res
+DEFAULT_BOOTSTRAP_SERVERS = ["localhost:9092"]
+DEFAULT_TOPIC = "scraping-events"
 
-       # Create a scraping event message
+
+def create_producer(bootstrap_servers: Optional[list[str]] = None):
+    from kafka import KafkaProducer
+
+    servers = bootstrap_servers or DEFAULT_BOOTSTRAP_SERVERS
+    return KafkaProducer(
+        bootstrap_servers=servers,
+        value_serializer=lambda x: json.dumps(x).encode("utf-8"),
+    )
+
+
+def scrape_and_publish(
+    producer,
+    crawler: EconCalendarCrawler,
+    topic: str = DEFAULT_TOPIC,
+    date_str: Optional[str] = None,
+) -> Optional[dict]:
+    if date_str is not None:
+        crawler.updateCrawlDate(date_str)
+    try:
+        response = crawler.fetch(crawler.url, cookies=crawler.cookiesJar)
+    except CrawlerBlockedError as exc:
+        logger.warning("Failed to fetch %s: %s", crawler.url, exc)
+        return None
+
+    df = crawler.macroEventScrapper(response.content)
     scraping_event = {
-        'timestamp': int(time.time()),
-        'product_url': product_url,
-        'price': earningsEventScrapper(response.content).to_json()
+        "timestamp": int(time.time()),
+        "product_url": crawler.url,
+        "events": df.to_json(orient="records"),
+        "row_count": len(df),
     }
-    
-    # Publish the scraping event to Kafka topic
     producer.send(topic, value=scraping_event)
     producer.flush()
-    print('Scraping event published:', scraping_event)
+    logger.info("Scraping event published to %s (%d rows)", topic, len(df))
+    return scraping_event
 
-# Run the scraper at regular intervals
-while True:
-    scrape_product_price()
-    time.sleep(300)  
-# Scrapes every 5 minutes
 
-def main():
-    scrape_product_price()
+def run_farmer(
+    bootstrap_servers: Optional[list[str]] = None,
+    topic: str = DEFAULT_TOPIC,
+    interval_seconds: int = 300,
+    date_str: Optional[str] = None,
+) -> None:
+    producer = create_producer(bootstrap_servers=bootstrap_servers)
+    with EconCalendarCrawler([], delay_range=(0.0, 0.0)) as crawler:
+        try:
+            while True:
+                scrape_and_publish(producer, crawler, topic=topic, date_str=date_str)
+                time.sleep(interval_seconds)
+        except KeyboardInterrupt:
+            logger.info("Farmer stopped by user.")
 
-if __name__=="__main__":
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(description="Publish economic calendar events to Kafka.")
+    parser.add_argument("--bootstrap-servers", nargs="+", default=DEFAULT_BOOTSTRAP_SERVERS)
+    parser.add_argument("--topic", default=DEFAULT_TOPIC)
+    parser.add_argument("--interval", type=int, default=300, help="Polling interval in seconds")
+    parser.add_argument("--date", default=None, help="Optional calendar date (YYYY-MM-DD)")
+    args = parser.parse_args()
+
+    run_farmer(
+        bootstrap_servers=args.bootstrap_servers,
+        topic=args.topic,
+        interval_seconds=args.interval,
+        date_str=args.date,
+    )
+
+
+if __name__ == "__main__":
     main()

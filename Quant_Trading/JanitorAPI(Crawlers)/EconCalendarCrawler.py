@@ -1,129 +1,128 @@
-from bs4 import BeautifulSoup as bs
-import requests
-import time
-import re
-import mechanize
-import json
-import os
-import io
+"""Economic calendar crawler for TradingEconomics.com.
+
+NOTE (2026-12 audit): TradingEconomics migrated /calendar to a Next.js App Router
+SPA (``self.__next_f.push``) with no server-rendered ``<table>`` rows. Legacy
+HTML parsing is retained for fixtures/backward compatibility, but live pulls now
+log a warning and should migrate to the official TradingEconomics API
+(https://docs.tradingeconomics.com/) or another structured provider.
+"""
+
+import argparse
+import logging
+from pathlib import Path
+from typing import Optional
+
 import pandas as pd
-import xmltodict
-import random
-from datetime import date,timedelta
-from pandas.tseries.offsets import BusinessDay as BDay
-import numpy as np
+from bs4 import BeautifulSoup as bs
 
-####################################################################################################
-# This is a wrapper to crawl the economic calendar data off of TradingEconomics.com
-# PLEASE NOTE THAT YOU CAN ONLY PULL DATA UP TO 10 YEARS IN THE PAST (in intervals less than 1 month)
-####################################################################################################
+try:
+    from .CrawlerFactory import BaseCrawler, CrawlerBlockedError
+except ImportError:
+    from CrawlerFactory import BaseCrawler, CrawlerBlockedError
+
+logger = logging.getLogger(__name__)
 
 
-DIR = r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache'
+class EconCalendarCrawler(BaseCrawler):
+    URL = "https://tradingeconomics.com/calendar"
+    TABLE_CLASSES = "table table-hover table-condensed"
+    COLUMNS = [
+        "Timestamp",
+        "Country",
+        "Flag",
+        "Event",
+        "Actual",
+        "Previous",
+        "Consensus",
+        "Forecast",
+    ]
 
-class EconCalendarCrawler(object):
-    def __init__(self, _dates:list[str]):
+    def __init__(
+        self,
+        _dates: list[str],
+        save_dir: Optional[str | Path] = None,
+        delay_range: tuple[float, float] = (5.0, 10.0),
+    ) -> None:
+        super().__init__(save_dir=save_dir, delay_range=delay_range)
         self.dates = _dates
-        # Updated headers for macOS Sonoma and Apple M3 Pro
-        self.url = 'https://tradingeconomics.com/calendar'
-        self.headers = {'user-agent': 'Mozilla/5.0 (WIndows NT 10.0; Win64; x64; rv:87.0) Gecko/20100101 Firefox/87.0',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.5',
-            'Connection': 'keep-alive',
-            'Upgrade-Insecure-Requests': '1',
-            'Cache-Control': 'max-age=0',
-            }
-        self.savDir = DIR
-        self.cookiesJar = None
-        self.dt = None
+        self.url = self.URL
+        self.cookiesJar: Optional[dict[str, str]] = None
+        self.dt: Optional[str] = None
 
-    def updateCrawlDate(self, dt):
-        self.cookiesJar = {'cal-custom-range':f'{dt}|{dt}',
-                  'cal-timezone-offset':'-300',
-                  'calendar-importance':'1'}
+    def updateCrawlDate(self, dt: str) -> None:
+        self.cookiesJar = {
+            "cal-custom-range": f"{dt}|{dt}",
+            "cal-timezone-offset": "-300",
+            "calendar-importance": "1",
+        }
         self.dt = dt
 
-    def macroEventScrapper(self, Response):
-        ### Manual Table Headers
-        headers = ["Timestamp", "Country", "Flag", "Event",
-                    "Actual", "Previous","Consensus", "Forecast"]
-        # Parse the HTML response
-        soup = bs(Response, 'html.parser')
-        # Extract Regex Identifiers
-        tableExtract = soup.find('table', 'table table-hover table-condensed')
-        # The first tr contains the field names.
-        datasets = []
-        if tableExtract == None:
+    def macroEventScrapper(self, response: bytes | str) -> pd.DataFrame:
+        soup = bs(response, "html.parser")
+        table_extract = soup.find("table", self.TABLE_CLASSES)
+        if table_extract is None:
+            html_str = response.decode("utf-8", errors="ignore") if isinstance(response, bytes) else response
+            if self.is_nextjs_spa(html_str):
+                logger.warning(
+                    "TradingEconomics /calendar returned a Next.js SPA without SSR HTML tables; "
+                    "plain requests scraping no longer returns macro calendar rows."
+                )
             return pd.DataFrame()
-        for row in tableExtract.find_all("tr")[1:]:
-            temp = row.find_all("td")
-            temp = list(filter(lambda x: len(x.text.strip()) > 0, temp))
-            if (len(temp) < len(headers)):
+
+        datasets = []
+        for row in table_extract.find_all("tr")[1:]:
+            cells = [td for td in row.find_all("td") if td.get_text(strip=True)]
+            if len(cells) < len(self.COLUMNS):
                 continue
-            dataset = dict(zip(headers, (td.get_text().strip() 
-                                        for td in temp)))
+            dataset = dict(zip(self.COLUMNS, (td.get_text(strip=True) for td in cells)))
             datasets.append(dataset)
-        res = pd.DataFrame(datasets)
-        return res
+        return pd.DataFrame(datasets)
 
-    def janitorsCheckpoint(self, savDir, fileName, df):
-        df.to_csv(os.path.join(savDir, "Economic_Calendar", fileName + "_scraps.csv"))
+    def janitorsCheckpoint(self, savDir: str | Path, fileName: str, df: pd.DataFrame) -> Path:
+        self.savDir = Path(savDir)
+        return self.save_checkpoint("Economic_Calendar", f"{fileName}_scraps.csv", df)
 
-    def scrape(self):
-        url = self.url
-        headers = self.headers
-        underlying = []
-        with requests.Session() as req:
-            req.headers.update(headers)
-            for key in self.dates:
-                ## don't api to get killed for botting 
-                rnd_wait = random.uniform(5,10)
-                time.sleep(rnd_wait)
-                self.updateCrawlDate(key)
-                if self.cookiesJar == None:
-                    r = req.get(url)
-                else:
-                    r = req.get(url,
-                                headers=self.headers,
-                                cookies=self.cookiesJar)
-                # json_extract = json.loads(r.text)
-                print(f"Extracting: {r.url} on {self.dt}")
-                goal = self.macroEventScrapper(r.content)
-                if (goal.empty):
-                    print(f"No events for {self.dt}")
-                    continue
-                self.janitorsCheckpoint(self.savDir,
-                                        "Economic_Calendar_{0}".format(key), goal)
-        print("oh... so you're done scrapping?")
-        return underlying
-    
-def get_all_days_between_dates(start_date, end_date):
-    """
-    Returns a list of dates between two dates (inclusive).
+    def scrape(self) -> list[pd.DataFrame]:
+        results: list[pd.DataFrame] = []
+        for key in self.dates:
+            self.polite_sleep()
+            self.updateCrawlDate(key)
+            try:
+                resp = self.fetch(self.url, cookies=self.cookiesJar)
+            except CrawlerBlockedError as exc:
+                logger.warning("Skipping %s: %s", key, exc)
+                continue
+            logger.info("Extracting: %s on %s", resp.url, self.dt)
+            goal = self.macroEventScrapper(resp.content)
+            if goal.empty:
+                logger.info("No macro events parsed for %s", self.dt)
+                continue
+            self.janitorsCheckpoint(self.savDir, f"Economic_Calendar_{key}", goal)
+            results.append(goal)
+        return results
 
-    Args:
-        start_date (date): The start date.
-        end_date (date): The end date.
 
-    Returns:
-        list: A list of dates between start_date and end_date.
-    """
-    dates = []
-    current_date = start_date
-    while current_date <= end_date:
-        dates.append(current_date.strftime("%Y-%m-%d"))
-        current_date += pd.DateOffset(days=1)
-    return dates
+def get_all_days_between_dates(start_date: str | pd.Timestamp, end_date: str | pd.Timestamp) -> list[str]:
+    """Return inclusive list of YYYY-MM-DD strings between two dates."""
+    return pd.date_range(start=start_date, end=end_date, freq="D").strftime("%Y-%m-%d").tolist()
 
-def main():
-    ## End Date
-    # end_dt = date(2025,1,1)
-    end_dt = pd.to_datetime("2025-02-09")
-    ## Start date
-    start_dt = pd.to_datetime("2015-06-08")
-    dt_list = get_all_days_between_dates(start_dt, end_dt)
-    janitorDos = EconCalendarCrawler(dt_list)
-    print(janitorDos.scrape())
 
-if __name__=="__main__":
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(description="Crawl TradingEconomics economic calendar.")
+    parser.add_argument("--start", required=True, help="Start date (YYYY-MM-DD)")
+    parser.add_argument("--end", required=True, help="End date (YYYY-MM-DD)")
+    parser.add_argument("--out-dir", default=None, help="Output cache directory (defaults to QUANT_CACHE_DIR or ./_cache)")
+    args = parser.parse_args()
+
+    dt_list = get_all_days_between_dates(args.start, args.end)
+    with EconCalendarCrawler(dt_list, save_dir=args.out_dir) as crawler:
+        results = crawler.scrape()
+        logger.info("Completed economic calendar crawl: %d non-empty days saved.", len(results))
+
+
+if __name__ == "__main__":
     main()

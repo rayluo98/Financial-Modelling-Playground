@@ -8,7 +8,9 @@ import yfinance as yf
 import pickle
 import os
 import math
-from ReferentialData.polygonData import PolygonAPI
+from pathlib import Path
+from configLoader import StorageConfig
+from ReferentialData.dataStore import open_data_store
 from DataAnalysis.DataExtensions import *
 from Filtering.KalmanFilter import KalmanFilter
 import logging
@@ -49,36 +51,29 @@ def logRetDtDailyTransform(df):
 
 
 def main():
-    DIR = r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache'
-    root_dir = r'C:\Users\raymo\OneDrive\Desktop\Playground\Financial-Modelling-Playground\Quant_Trading\Histo'
-    COR_DIR = r'\Users\raymo\OneDrive\Desktop\Playground\Financial-Modelling-Playground\Quant_Trading\Clustering'
+    cfg = StorageConfig.from_env()
+    repo_root = Path(__file__).resolve().parent.parent
+    histo_dir = repo_root / "Histo"
+    eda_out_dir = cfg.derived_dir / "eda"
+    eda_out_dir.mkdir(parents=True, exist_ok=True)
     # Tickers to Load
-    UNIVERSE = list(pd.read_csv(os.path.join(root_dir, 'clean_names.csv'))['0'])
-    # UNIVERSE = ['AAPL']
+    UNIVERSE = list(pd.read_csv(histo_dir / "clean_names.csv")["0"])
     ## End Date
     end_dt = "2025-01-01"
     ## Start date
     start_dt = "2020-01-01"
 
-    colnames = ["Close", "Volume"]
-    DataLoader = PolygonAPI()
-    MID_LOADED = False
-    HIGH_LOADED = False
-    if not MID_LOADED:
-        mid_df = {}
-    if not HIGH_LOADED:
-        high_df = {}
-    # ### loading in low frequency data
-    # if len(mid_df) == 0:
-    #     mid_df = DataLoader.getPrices(UNIVERSE, "day", logDir=os.path.join(DIR,"Beta_Callibration"), _parallel=True)
-    #     MID_LOADED = True
+    ### loading hourly bars via unified MarketDataStore (local Parquet or remote HTTP API)
+    with open_data_store() as store:
+        bars_df = store.read_bars(tickers=UNIVERSE, start=start_dt, end=end_dt, timespan="hour")
 
-    ### loading in high frequency data
-    if len(high_df) == 0:
-        high_df = DataLoader.getPrices(UNIVERSE, timespan="hour", 
-                                    from_ = start_dt, 
-                                    to_=end_dt, logDir=DIR, override=False, _parallel=True)
-        HIGH_LOADED = True
+    high_by_ticker: dict[str, pd.DataFrame] = {}
+    if not bars_df.empty:
+        bars_df = bars_df.copy()
+        bars_df["timestamp"] = pd.to_datetime(bars_df["ts"], utc=True).astype("int64") // 10**6
+        for tkr, grp in bars_df.groupby("ticker"):
+            high_by_ticker[tkr] = grp.drop(columns=["ts", "timespan", "adjusted", "year", "month"], errors="ignore").reset_index(drop=True)
+    high_df = (high_by_ticker, {})
 
     master_df = pd.DataFrame()
     master_df = pd.concat(high_df[0].values())
@@ -163,8 +158,8 @@ def main():
         except:
             print(f"Error loading {ticker}")
         
-    intraday_summary.to_csv(r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\EDA\INTRADAY_SUMMARY.csv')
-    interday_summary.to_csv(r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\EDA\INTERDAY_SUMMARY.csv')
+    intraday_summary.to_csv(eda_out_dir / "INTRADAY_SUMMARY.csv")
+    interday_summary.to_csv(eda_out_dir / "INTERDAY_SUMMARY.csv")
 
 
 if __name__ == "__main__":

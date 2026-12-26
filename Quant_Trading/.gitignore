@@ -1,0 +1,20 @@
+# Secrets & API credentials
+*ApiKey.txt
+*api_key*
+.env
+.env.*
+tokens.json
+
+# Local databases & caches
+cookies.db
+tkr-tz.db
+_cache/
+_datalake/
+_replay_cache/
+_nas_local/
+
+# Python & Jupyter artifacts
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/

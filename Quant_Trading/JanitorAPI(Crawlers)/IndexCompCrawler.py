@@ -1,81 +1,113 @@
-import requests
+"""ETF holdings crawler targeting Zacks.com.
+
+NOTE: ETF holdings, constituent weights, and NAV data are being migrated to
+the Massive ETF Global API in ``ReferentialData/massiveData.py``.
+
+2026-12 audit: ``https://www.zacks.com/funds/etf/{ticker}/holding`` currently
+responds with an Imperva/Incapsula JS challenge stub (``/_Incapsula_Resource``),
+so plain ``requests`` scraping cannot retrieve live holdings.
+"""
+
+import argparse
+import logging
 import re
-import json
-import os
-import io
+from pathlib import Path
+from typing import Optional
+
 import pandas as pd
-import xmltodict
-import random
-import time
+
+try:
+    from .CrawlerFactory import BaseCrawler, CrawlerBlockedError
+except ImportError:
+    from CrawlerFactory import BaseCrawler, CrawlerBlockedError
+
+logger = logging.getLogger(__name__)
 
 
-DIR = r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache'
+class IndexCrawler(BaseCrawler):
+    URL = "https://www.zacks.com/funds/etf/{}/holding"
 
-class IndexCrawler(object):
-    def __init__(self, _indices:list[str]):
+    def __init__(
+        self,
+        _indices: list[str],
+        save_dir: Optional[str | Path] = None,
+        delay_range: tuple[float, float] = (0.5, 3.0),
+    ) -> None:
+        super().__init__(save_dir=save_dir, delay_range=delay_range)
         self.indices = _indices
-        # Updated headers for macOS Sonoma and Apple M3 Pro
-        self.headers = {
-            "User-Agent": "Mozilla/5.0 (Macintosh; Apple M3 Pro Mac OS X 14_6_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36"
-        }
-        self.url = "https://www.zacks.com/funds/etf/{}/holding"
-        self.savDir = DIR
+        self.url = self.URL
 
-    def componentWtScrapper(self, txtResponse: str):
-        # Extract Regex Identifiers
-        tableExtract = re.findall(r'<\\/span><\\/span><\\/a>",(.*?)" alt=\\"View Report\\', txtResponse)
-        ### Manual Table Headers
-        headers = ['Shares', 'Pct Weight', 'YoY Change']
-        res = {}
-        errors = {}
-        for row in tableExtract:
-            row_extract = {}
-            ticker_delimiter_idx = row.rfind('/')
-            if (ticker_delimiter_idx == -1):
-                errors[row] = "Couldn't find ticker name in extract!"
+    def componentWtScrapper(self, txtResponse: str) -> dict[str, dict[str, float]]:
+        table_extract = re.findall(
+            r'<\\/span><\\/span><\\/a>",(.*?)" alt=\\"View Report\\', txtResponse
+        )
+        headers = ["Shares", "Pct Weight", "YoY Change"]
+        res: dict[str, dict[str, float]] = {}
+        for row in table_extract:
+            ticker_delimiter_idx = row.rfind("/")
+            if ticker_delimiter_idx == -1:
+                logger.debug("Couldn't find ticker name in extract: %s", row[:80])
                 continue
-            ticker = row[ticker_delimiter_idx + 1:].replace("\\","")
+            ticker = row[ticker_delimiter_idx + 1 :].replace("\\", "")
             table_delimiter_idx = row.find("<")
-            row = row[:table_delimiter_idx].replace(",","")
-            row_split = row.split('\"')
-            for i in range(len(headers)):
-                row_extract[headers[i]] = float(row_split[2*i + 1] if row_split[2*i+1] != "NA" else 0)
+            cleaned = row[:table_delimiter_idx].replace(",", "")
+            row_split = cleaned.split('"')
+            if len(row_split) < 2 * len(headers):
+                logger.debug("Unexpected row structure for %s: %s", ticker, cleaned[:80])
+                continue
+            row_extract = {}
+            for i, col in enumerate(headers):
+                val = row_split[2 * i + 1]
+                row_extract[col] = 0.0 if val == "NA" else float(val)
             res[ticker] = row_extract
         return res
 
-    def componentScrapper(self, txtResponse: str):
-        # Extract Regex Identifiers
-        return re.findall(r'etf\\\/(.*?)\\', txtResponse)
-    
-    def janitorsCheckpoint(self, savDir, fileName, df):
-        df.to_csv(os.path.join(savDir, fileName, fileName + "_scraps.csv"))
-        print("oh... so you're done scrapping?")
+    def componentScrapper(self, txtResponse: str) -> list[str]:
+        return re.findall(r"etf\\\/(.*?)\\", txtResponse)
 
+    def janitorsCheckpoint(self, savDir: str | Path, fileName: str, df: pd.DataFrame) -> Path:
+        self.savDir = Path(savDir)
+        return self.save_checkpoint(fileName, f"{fileName}_scraps.csv", df)
 
-    def scrape(self):
-        url = self.url
-        headers = self.headers
-        underlying = []
-        with requests.Session() as req:
-            req.headers.update(headers)
-            for key in self.indices:
-                r = req.get(url.format(key))
-                # json_extract = json.loads(r.text)
-                print(f"Extracting: {r.url}")
-                subquest = pd.DataFrame(self.componentWtScrapper(r.text)).transpose()
-                # self.janitorsCheckpoint(self.savDir, key, subquest)
-                goal = self.componentScrapper(r.text)
-                print(goal)
-                underlying.append(goal)
-                print(len(goal))
-                ## don't api to get killed for botting 
-                rnd_wait = random.uniform(0,3)
-                time.sleep(rnd_wait)
+    def scrape(self, save: bool = False) -> list[list[str]]:
+        underlying: list[list[str]] = []
+        for key in self.indices:
+            try:
+                resp = self.fetch(self.url.format(key))
+            except CrawlerBlockedError as exc:
+                logger.warning(
+                    "Zacks blocked request for %s (%s). Use ReferentialData/massiveData.py for ETF holdings.",
+                    key,
+                    exc,
+                )
+                continue
+            logger.info("Extracting: %s", resp.url)
+            weights_df = pd.DataFrame(self.componentWtScrapper(resp.text)).transpose()
+            if save and not weights_df.empty:
+                self.janitorsCheckpoint(self.savDir, key, weights_df)
+            components = self.componentScrapper(resp.text)
+            if not components:
+                logger.warning("No ETF components extracted for %s (page layout changed or blocked).", key)
+            underlying.append(components)
+            self.polite_sleep()
         return underlying
 
-def main():
-    janitorUno = IndexCrawler(['SPY','QQQ'])
-    print(janitorUno.scrape())
 
-if __name__=="__main__":
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(description="Crawl Zacks ETF holdings (legacy; prefer Massive ETF Global).")
+    parser.add_argument("tickers", nargs="*", default=["SPY", "QQQ"], help="ETF ticker symbols")
+    parser.add_argument("--out-dir", default=None, help="Output cache directory")
+    parser.add_argument("--save", action="store_true", help="Save parsed weights CSV checkpoints")
+    args = parser.parse_args()
+
+    with IndexCrawler(args.tickers, save_dir=args.out_dir) as crawler:
+        res = crawler.scrape(save=args.save)
+        logger.info("Scraped %d ETF constituent lists.", len(res))
+
+
+if __name__ == "__main__":
     main()

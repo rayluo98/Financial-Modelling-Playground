@@ -19,46 +19,66 @@ import yfinance as yf
 import pickle
 import os
 import math
-from ReferentialData.polygonData import PolygonAPI
+from pathlib import Path
+from configLoader import StorageConfig
+from ReferentialData.dataStore import open_data_store
 from DataAnalysis import DataExtensions
 from Filtering.KalmanFilter import KalmanFilter
 
-def loadHisto(BUCKETS, start_dt, end_dt, DIR):
-        # Concatenating dictionary value lists
-    UNIVERSE=[]
-    for i in list(BUCKETS.values()):
-        UNIVERSE.extend(i)
+def _bars_df_to_ticker_dict(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    if df.empty:
+        return {}
+    work = df.copy()
+    if "timestamp" not in work.columns and "ts" in work.columns:
+        work["timestamp"] = pd.to_datetime(work["ts"], utc=True).astype("int64") // 10**6
+    return {
+        tkr: grp.drop(columns=["ts", "timespan", "adjusted", "year", "month"], errors="ignore").reset_index(drop=True)
+        for tkr, grp in work.groupby("ticker")
+    }
 
-    colnames = ["Close", "Volume"]
-    DataLoader = PolygonAPI()
-    ### loading in low frequency data
-    if len(mid_df) == 0:
-        mid_df = DataLoader.getPrices(UNIVERSE, timespan= "day", from_ = start_dt, 
-                                        to_=end_dt,
-                                    logDir=os.path.join(DIR,"Beta_Callibration"), _parallel=True)
 
-    ### loading in high frequency data
-    if len(high_df) == 0:
-        high_df = DataLoader.getPrices(UNIVERSE,from_ = start_dt, 
-                                        to_=end_dt, timespan="minute", logDir=DIR, _parallel=True)
+def loadHisto(BUCKETS, start_dt, end_dt, DIR=None):
+    # Concatenating dictionary value lists
+    UNIVERSE = []
+    for bucket in BUCKETS.values():
+        UNIVERSE.extend(bucket)
+    UNIVERSE = sorted(set(UNIVERSE))
 
-    return high_df, mid_df
+    with open_data_store() as store:
+        mid_raw = store.read_bars(tickers=UNIVERSE, start=start_dt, end=end_dt, timespan="day")
+        high_raw = store.read_bars(tickers=UNIVERSE, start=start_dt, end=end_dt, timespan="minute")
+
+    return (_bars_df_to_ticker_dict(high_raw), {}), (_bars_df_to_ticker_dict(mid_raw), {})
+
+
+def _resolve_beta_file(filename: str, cfg: StorageConfig) -> Path:
+    primary = cfg.derived_dir / "beta_calibration" / filename
+    if primary.is_file():
+        return primary
+    legacy = cfg.legacy_cache_dir / "Beta_Callibration" / filename
+    if legacy.is_file():
+        return legacy
+    raise FileNotFoundError(f"Could not find {filename} under {primary.parent} or {legacy.parent}.")
+
 
 def getBenchmarkData():
-    beta = pd.read_csv(r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache\Beta_Callibration\^FTW5000_beta.csv')
-    beta = beta.loc[:, ~beta.columns.str.contains('^Unnamed')]
-    beta['Beta'] = [float(x.split(",")[0][1:]) for x in beta['Beta']]
+    cfg = StorageConfig.from_env()
+    repo_root = Path(__file__).resolve().parents[2]
+    beta = pd.read_csv(_resolve_beta_file("^FTW5000_beta.csv", cfg))
+    beta = beta.loc[:, ~beta.columns.str.contains("^Unnamed")]
+    beta["Beta"] = [float(str(x).split(",")[0][1:]) for x in beta["Beta"]]
     beta = beta.set_index("Ticker")
-    beta = beta.to_dict()['Beta']
+    beta = beta.to_dict()["Beta"]
 
-    bm_data = pd.read_csv(r'C:\Users\raymo\OneDrive\Desktop\Playground\Financial-Modelling-Playground\Quant_Trading\BetaModels\FTW5000.csv')
-
+    bm_data = pd.read_csv(repo_root / "BetaModels" / "FTW5000.csv")
     return beta, bm_data
 
+
 def getCorrData(BUCKETS):
-    corr = pd.read_csv(r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache\Beta_Callibration\pairwise_corr.csv')
-    corr = corr.loc[:, ~corr.columns.str.contains('^Unnamed')]
-    bucket_corr_mask = lambda price_data: len(set(price_data[0].split(',')).intersection(set(BUCKETS[list(BUCKETS.keys())[0]])))==2
+    cfg = StorageConfig.from_env()
+    corr = pd.read_csv(_resolve_beta_file("pairwise_corr.csv", cfg))
+    corr = corr.loc[:, ~corr.columns.str.contains("^Unnamed")]
+    bucket_corr_mask = lambda price_data: len(set(price_data[0].split(",")).intersection(set(BUCKETS[list(BUCKETS.keys())[0]]))) == 2
     corr = corr[corr.apply(bucket_corr_mask, axis=1)]
     corr = corr.sort_values(by="Cross Correlation")
     return corr
@@ -133,16 +153,16 @@ def main():
     ## Start date
     start_dt = "2020-01-20"
     # Loading "pairs trade" buckets
-    DIR = r'C:\Users\raymo\OneDrive\Desktop\Ray Stuff\_Cache'
-    COR_DIR = r'\Users\raymo\OneDrive\Desktop\Playground\Financial-Modelling-Playground\Quant_Trading\Clustering'
-    with open(os.path.join(COR_DIR, "correlation_buckets_no_shorts.pkl"), "rb") as file:
+    cfg = StorageConfig.from_env()
+    cor_dir = Path(__file__).resolve().parents[2] / "Clustering"
+    with open(cor_dir / "correlation_buckets_no_shorts.pkl", "rb") as file:
         BUCKETS = pickle.load(file)
 
-    high_df, mid_df = loadHisto(BUCKETS, start_dt, end_dt, DIR)
+    high_df, mid_df = loadHisto(BUCKETS, start_dt, end_dt, cfg.datalake_dir)
 
     beta, bm_data = getBenchmarkData()
     bm_ticker = "^FTW5000"
-    corr = getCorrData()
+    corr = getCorrData(BUCKETS)
 
     for ref_ticker in BUCKETS:
         bucket_mask = lambda price_data: price_data[0] in BUCKETS[ref_ticker]

@@ -1,0 +1,11 @@
+# Self-hosted automatic HTTPS (Let's Encrypt) reverse proxy for dataServer.py
+# Set QUANT_DOMAIN=data.example.com in your .env file.
+{$QUANT_DOMAIN} {
+    reverse_proxy data-api:8000
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        -Server
+    }
+}

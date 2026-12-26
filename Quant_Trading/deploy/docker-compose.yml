@@ -1,0 +1,43 @@
+services:
+  data-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: quant-data-api
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      - QUANT_DATA_LAKE_DIR=/data/datalake
+      - QUANT_API_TOKENS_JSON=${QUANT_API_TOKENS_JSON}
+      - QUANT_SERVER_HOST=0.0.0.0
+      - QUANT_SERVER_PORT=8000
+    volumes:
+      # Bind-mount the Parquet data lake STRICTLY READ-ONLY
+      - ${DATA_LAKE_HOST_DIR:-./_datalake}:/data/datalake:ro
+    # Option A: expose behind your private VPN.
+    # Option B: run with `--profile tls` for automatic HTTPS termination.
+    ports:
+      - "${QUANT_BIND_ADDR:-127.0.0.1}:8000:8000"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: quant-data-caddy
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      - data-api
+    environment:
+      - QUANT_DOMAIN=${QUANT_DOMAIN:?Set QUANT_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
