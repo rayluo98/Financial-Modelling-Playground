@@ -453,6 +453,55 @@ class TestDataLake(unittest.TestCase):
                 self.assertIs(bool(out.loc["G", "otc"]), False)
                 self.assertTrue(pd.isna(out.loc["H", "otc"]))
 
+    def test_partition_directory_pruning(self) -> None:
+        from ReferentialData.dataLake import _collect_pruned_parquet_files
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with DataLake(tmpdir) as lake:
+                bars = pd.DataFrame(
+                    [
+                        {"ticker": "SPY", "ts": "2023-12-31T23:55:00Z", "close": 470.0},
+                        {"ticker": "SPY", "ts": "2024-01-05T15:00:00Z", "close": 471.0},
+                        {"ticker": "SPY", "ts": "2024-02-05T15:00:00Z", "close": 490.0},
+                        {"ticker": "SPY", "ts": "2025-01-05T15:00:00Z", "close": 590.0},
+                    ]
+                )
+                lake.write_bars(bars, timespan="minute", adjusted=False)
+                base_dir = Path(tmpdir) / "market_bars" / "timespan=minute" / "adjusted=false"
+
+                # Tz-aware range selects ONLY year=2024/month=01
+                tz_files = _collect_pruned_parquet_files(
+                    base_dir,
+                    start="2024-01-01T00:00:00Z",
+                    end="2024-01-10T23:59:59Z",
+                )
+                self.assertEqual(len(tz_files), 1)
+                self.assertEqual(tz_files[0].relative_to(base_dir).as_posix(), "year=2024/month=01/part.parquet")
+
+                # Naive range pads ±1 day for TZ safety: includes 2023-12 & 2024-01, excludes 2024-02 & 2025-01
+                naive_files = _collect_pruned_parquet_files(
+                    base_dir,
+                    start="2024-01-01",
+                    end="2024-01-10",
+                )
+                rels = [p.relative_to(base_dir).as_posix() for p in naive_files]
+                self.assertEqual(rels, ["year=2023/month=12/part.parquet", "year=2024/month=01/part.parquet"])
+
+                # Out-of-range returns empty list and empty DataFrame cleanly
+                self.assertEqual(_collect_pruned_parquet_files(base_dir, start="2030-01-01"), [])
+                self.assertTrue(lake.read_bars(["SPY"], timespan="minute", adjusted=False, start="2030-01-01").empty)
+
+                # read_bars still returns exact matching row with pruning enabled
+                jan = lake.read_bars(
+                    ["SPY"],
+                    timespan="minute",
+                    adjusted=False,
+                    start="2024-01-01T00:00:00Z",
+                    end="2024-01-10T23:59:59Z",
+                )
+                self.assertEqual(len(jan), 1)
+                self.assertAlmostEqual(jan.loc[0, "close"], 471.0)
+
 
 if __name__ == "__main__":
     unittest.main()

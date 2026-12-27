@@ -70,6 +70,72 @@ def _normalize_nullable_upper(series: pd.Series) -> pd.Series:
     return norm.mask(norm.isin(_NULL_STRINGS), pd.NA)
 
 
+def _parse_bound_utc(val: Optional[str], is_end: bool) -> Optional[pd.Timestamp]:
+    """Parse a date/timestamp bound into UTC; pad naive inputs by 1 day for TZ safety."""
+    if val is None:
+        return None
+    ts = pd.Timestamp(val)
+    if ts.tzinfo is not None:
+        return ts.tz_convert("UTC")
+    utc_ts = ts.tz_localize("UTC")
+    return utc_ts + pd.Timedelta(days=1) if is_end else utc_ts - pd.Timedelta(days=1)
+
+
+def _collect_pruned_parquet_files(
+    base_dir: Path,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+) -> list[Path]:
+    """Collect ``*.parquet`` files under ``base_dir``, pruning ``year=``/``month=`` subtrees."""
+    if not base_dir.is_dir():
+        return []
+    start_utc = _parse_bound_utc(start, is_end=False)
+    end_utc = _parse_bound_utc(end, is_end=True)
+
+    if start_utc is None and end_utc is None:
+        return sorted(base_dir.rglob("*.parquet"))
+
+    files: list[Path] = []
+
+    def _walk(cur_dir: Path, current_year: Optional[int]) -> None:
+        for entry in sorted(cur_dir.iterdir()):
+            if entry.is_file():
+                if entry.suffix.lower() == ".parquet":
+                    files.append(entry)
+                continue
+            if not entry.is_dir():
+                continue
+
+            name = entry.name
+            if name.startswith("year="):
+                try:
+                    year_val = int(name.split("=", 1)[1])
+                except ValueError:
+                    _walk(entry, current_year)
+                    continue
+                if start_utc is not None and year_val < start_utc.year:
+                    continue
+                if end_utc is not None and year_val > end_utc.year:
+                    continue
+                _walk(entry, year_val)
+            elif name.startswith("month=") and current_year is not None:
+                try:
+                    month_val = int(name.split("=", 1)[1])
+                except ValueError:
+                    _walk(entry, current_year)
+                    continue
+                if start_utc is not None and (current_year, month_val) < (start_utc.year, start_utc.month):
+                    continue
+                if end_utc is not None and (current_year, month_val) > (end_utc.year, end_utc.month):
+                    continue
+                _walk(entry, current_year)
+            else:
+                _walk(entry, current_year)
+
+    _walk(base_dir, None)
+    return sorted(files)
+
+
 def _normalize_nullable_bool(series: pd.Series) -> pd.Series:
     """Vectorized normalization of mixed bool/numeric/string/null values to pandas ``boolean``."""
     if str(series.dtype) == "boolean":
@@ -621,7 +687,7 @@ class DataLake:
         ts_dir = self.root / "market_bars" / f"timespan={timespan}"
         if adjusted is not None:
             ts_dir = ts_dir / f"adjusted={'true' if adjusted else 'false'}"
-        files = sorted(ts_dir.rglob("*.parquet")) if ts_dir.is_dir() else []
+        files = _collect_pruned_parquet_files(ts_dir, start=start, end=end)
         if not files:
             return pd.DataFrame()
 
@@ -662,15 +728,18 @@ class DataLake:
         if not base_dir.is_dir():
             return pd.DataFrame()
 
+        prune_start = effective_date if effective_date is not None else start
+        prune_end = effective_date if effective_date is not None else end
+
         if etfs:
             files: list[Path] = []
             for etf in etfs:
                 etf_dir = base_dir / f"composite_ticker={etf}"
                 if etf_dir.is_dir():
-                    files.extend(etf_dir.rglob("*.parquet"))
+                    files.extend(_collect_pruned_parquet_files(etf_dir, start=prune_start, end=prune_end))
             files = sorted(files)
         else:
-            files = sorted(base_dir.rglob("*.parquet"))
+            files = _collect_pruned_parquet_files(base_dir, start=prune_start, end=prune_end)
 
         if not files:
             return pd.DataFrame()
