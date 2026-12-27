@@ -161,7 +161,25 @@ def fetch_ticker_aggs(
         payload: Optional[dict[str, Any]] = None
         for attempt in range(1, max_retries + 1):
             pacer.wait()
-            resp = session.get(url, params=params, timeout=timeout)
+            try:
+                resp = session.get(url, params=params, timeout=timeout)
+            except requests.RequestException as exc:
+                wait_s = min(60.0, 5.0 * (2 ** (attempt - 1)))
+                logger.warning(
+                    "Network error on %s (%s, attempt %d/%d): %s; sleeping %.1fs",
+                    tkr,
+                    timespan,
+                    attempt,
+                    max_retries,
+                    exc,
+                    wait_s,
+                )
+                if attempt == max_retries:
+                    raise RuntimeError(
+                        f"Exhausted retries on network error for {tkr} ({timespan}): {exc}"
+                    ) from exc
+                sleeper(wait_s)
+                continue
             if resp.status_code == 429:
                 logger.warning(
                     "HTTP 429 on %s (%s, attempt %d/%d); sleeping %.1fs",
@@ -243,11 +261,36 @@ def load_state(state_path: Path) -> dict[str, Any]:
     return {"completed": {}, "errors": {}}
 
 
-def save_state(state_path: Path, state: dict[str, Any]) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
+def save_state(
+    state_path: Path,
+    state: dict[str, Any],
+    retries: int = 3,
+    retry_sleep: float = 5.0,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> None:
     tmp_path = state_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    os.replace(tmp_path, state_path)
+    payload = json.dumps(state, indent=2)
+    last_err: Optional[OSError] = None
+    for attempt in range(1, retries + 1):
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, state_path)
+            return
+        except OSError as exc:
+            last_err = exc
+            if attempt == retries:
+                break
+            logger.warning(
+                "SMB/IO error saving state %s (attempt %d/%d): %s; sleeping %.1fs",
+                state_path,
+                attempt,
+                retries,
+                exc,
+                retry_sleep,
+            )
+            sleeper(retry_sleep)
+    raise RuntimeError(f"Failed saving state {state_path} after {retries} attempts: {last_err}") from last_err
 
 
 def run_catchup(

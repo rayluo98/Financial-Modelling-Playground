@@ -129,6 +129,37 @@ class TestMassiveCatchup(unittest.TestCase):
         self.assertEqual(str(df["otc"].dtype), "boolean")
         self.assertIs(bool(df.loc[0, "otc"]), True)
 
+    def test_fetch_recovers_from_transient_network_error(self) -> None:
+        import requests
+
+        sleeps: list[float] = []
+        session = MagicMock()
+        session.get.side_effect = [
+            requests.ConnectionError("remote disconnected"),
+            _mock_resp(
+                200,
+                {
+                    "status": "OK",
+                    "results": [{"t": 1735794000000, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 200}],
+                },
+            ),
+        ]
+        pacer = MonotonicPacer(min_interval_sec=0.0, sleeper=sleeps.append)
+        df = fetch_ticker_aggs(
+            session=session,
+            pacer=pacer,
+            ticker="SPY",
+            timespan="hour",
+            adjusted=False,
+            start="2025-01-01",
+            end="2025-01-02",
+            sleeper=sleeps.append,
+        )
+        self.assertEqual(len(df), 1)
+        self.assertAlmostEqual(df.loc[0, "close"], 100.5)
+        self.assertEqual(session.get.call_count, 2)
+        self.assertEqual(sleeps, [5.0])
+
 
 if __name__ == "__main__":
     unittest.main()
