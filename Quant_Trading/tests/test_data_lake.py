@@ -265,8 +265,8 @@ class TestDataLake(unittest.TestCase):
             legacy_part = (
                 Path(tmpdir)
                 / "etf_constituents"
-                / "composite_ticker=SPY"
                 / "year=2026"
+                / "month=12"
                 / "part.parquet"
             )
             legacy_part.parent.mkdir(parents=True, exist_ok=True)
@@ -501,6 +501,65 @@ class TestDataLake(unittest.TestCase):
                 )
                 self.assertEqual(len(jan), 1)
                 self.assertAlmostEqual(jan.loc[0, "close"], 471.0)
+
+    def test_etf_constituents_monthly_layout_and_compaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with DataLake(tmpdir) as lake:
+                # Write multi-month constituents and confirm year=YYYY/month=MM/part.parquet layout
+                paths = lake.write_etf_constituents(
+                    pd.DataFrame(
+                        [
+                            {"composite_ticker": "SPY", "effective_date": "2026-11-20", "constituent_ticker": "AAPL", "weight": 0.070},
+                            {"composite_ticker": "SPY", "effective_date": "2026-12-10", "constituent_ticker": "AAPL", "weight": 0.072},
+                            {"composite_ticker": "QQQ", "effective_date": "2026-12-10", "constituent_ticker": "AAPL", "weight": 0.085},
+                        ]
+                    )
+                )
+                rels = sorted(p.relative_to(Path(tmpdir)).as_posix() for p in paths)
+                self.assertEqual(
+                    rels,
+                    [
+                        "etf_constituents/year=2026/month=11/part.parquet",
+                        "etf_constituents/year=2026/month=12/part.parquet",
+                    ],
+                )
+
+                # Stage shards overlapping 2026-12 (SPY AAPL updated to 0.074, new MSFT row) and compact
+                stage_dir = Path(tmpdir) / "stage" / "year=2026" / "month=12"
+                stage_dir.mkdir(parents=True)
+                pd.DataFrame(
+                    [
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-12-10",
+                            "constituent_ticker": "AAPL",
+                            "constituent_key": "AAPL",
+                            "weight": 0.074,
+                        },
+                        {
+                            "composite_ticker": "SPY",
+                            "effective_date": "2026-12-10",
+                            "constituent_ticker": "MSFT",
+                            "constituent_key": "MSFT",
+                            "weight": 0.068,
+                        },
+                    ]
+                ).to_parquet(stage_dir / "shard_000001.parquet", index=False)
+
+                written = lake.compact_etf_constituent_shards(Path(tmpdir) / "stage")
+                self.assertEqual(written, 1)
+
+                # Single-ETF read returns updated SPY AAPL + MSFT (no QQQ bleed)
+                spy_dec = lake.read_etf_constituents("SPY", effective_date="2026-12-10")
+                self.assertEqual(spy_dec["constituent_ticker"].tolist(), ["AAPL", "MSFT"])
+                self.assertAlmostEqual(spy_dec.loc[0, "weight"], 0.074)
+
+                # Reverse lookup across ALL ETFs holding AAPL in Dec 2026
+                aapl_holders = lake.read_etf_constituents(
+                    effective_date="2026-12-10",
+                    constituent_tickers=["AAPL"],
+                )
+                self.assertEqual(aapl_holders["composite_ticker"].tolist(), ["QQQ", "SPY"])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 Layout (coarsely partitioned by time to avoid SMB small-file overhead):
 - ``market_bars/timespan={day|hour|minute}/adjusted={true|false}/year={YYYY}/[month={MM}/]part.parquet``
   (monthly sub-partitioning only for ``minute`` bars)
-- ``etf_constituents/composite_ticker={ETF}/year={YYYY}/part.parquet``
+- ``etf_constituents/year={YYYY}/month={MM}/part.parquet``
 - ``etf_nav_flows/year={YYYY}/part.parquet``
 - ``shares_outstanding/year={YYYY}/part.parquet``
 - ``econ_calendar/year={YYYY}/part.parquet``
@@ -440,7 +440,7 @@ class DataLake:
         return written
 
     def write_etf_constituents(self, df: pd.DataFrame) -> list[Path]:
-        """Write ETF holdings to ``etf_constituents/composite_ticker={ETF}/year={YYYY}/part.parquet``."""
+        """Write ETF holdings to ``etf_constituents/year={YYYY}/month={MM}/part.parquet``."""
         if df.empty:
             return []
         required = ("composite_ticker", "effective_date", "constituent_ticker")
@@ -454,26 +454,157 @@ class DataLake:
         eff_dt = pd.to_datetime(work["effective_date"])
         work["effective_date"] = eff_dt.dt.strftime("%Y-%m-%d")
         work["_year"] = eff_dt.dt.year
+        work["_month"] = eff_dt.dt.month
 
         written: list[Path] = []
-        for (etf, year), chunk in work.groupby(["composite_ticker", "_year"], sort=True):
+        for (year, month), chunk in work.groupby(["_year", "_month"], sort=True):
             part_path = (
                 self.root
                 / "etf_constituents"
-                / f"composite_ticker={etf}"
                 / f"year={int(year)}"
+                / f"month={int(month):02d}"
                 / "part.parquet"
             )
-            payload = chunk.drop(columns=["_year"])
+            payload = chunk.drop(columns=["_year", "_month"])
             written.append(
                 self._write_partition(
                     part_path,
                     payload,
                     ["composite_ticker", "effective_date", "constituent_key"],
-                    ["effective_date", "constituent_key"],
+                    ["composite_ticker", "effective_date", "constituent_key"],
                     pre_dedup_fn=_ensure_constituent_key,
                 )
             )
+        return written
+
+    def compact_etf_constituent_shards(
+        self,
+        stage_root: str | Path,
+        temp_dir: Optional[str | Path] = None,
+    ) -> int:
+        """Compact staged monthly ETF constituent shards into ZSTD lake partitions via DuckDB."""
+        stage_path = Path(stage_root)
+        if not stage_path.is_dir():
+            return 0
+
+        shard_dirs: dict[Path, list[Path]] = {}
+        for shard in sorted(stage_path.rglob("shard_*.parquet")):
+            rel_dir = shard.parent.relative_to(stage_path)
+            shard_dirs.setdefault(rel_dir, []).append(shard)
+
+        if not shard_dirs:
+            return 0
+
+        str_cols = (
+            "processed_date",
+            "effective_date",
+            "composite_ticker",
+            "constituent_ticker",
+            "constituent_name",
+            "isin",
+            "figi",
+            "us_code",
+            "sedol",
+            "country_of_exchange",
+            "asset_class",
+            "security_type",
+            "currency_traded",
+            "constituent_key",
+        )
+        num_cols = ("weight", "shares_held", "market_value", "constituent_rank")
+        proj_sql = ", ".join(
+            [f"CAST({c} AS VARCHAR) AS {c}" for c in str_cols]
+            + [f"CAST({c} AS DOUBLE) AS {c}" for c in num_cols]
+        )
+        final_cols_sql = ", ".join([
+            "processed_date",
+            "effective_date",
+            "composite_ticker",
+            "constituent_ticker",
+            "constituent_name",
+            "weight",
+            "shares_held",
+            "market_value",
+            "constituent_rank",
+            "isin",
+            "figi",
+            "us_code",
+            "sedol",
+            "country_of_exchange",
+            "asset_class",
+            "security_type",
+            "currency_traded",
+            "constituent_key",
+        ])
+
+        base_dir = self.root / "etf_constituents"
+        con = duckdb.connect(database=":memory:")
+        written = 0
+
+        def _proj_for(file_list_sql: str) -> str:
+            present = {
+                row[0]
+                for row in con.execute(
+                    f"DESCRIBE SELECT * FROM read_parquet({file_list_sql}, union_by_name=true)"
+                ).fetchall()
+            }
+            exprs = [
+                f"CAST({c} AS VARCHAR) AS {c}" if c in present else f"CAST(NULL AS VARCHAR) AS {c}"
+                for c in str_cols
+            ] + [
+                f"CAST({c} AS DOUBLE) AS {c}" if c in present else f"CAST(NULL AS DOUBLE) AS {c}"
+                for c in num_cols
+            ]
+            return ", ".join(exprs)
+
+        try:
+            if temp_dir is not None:
+                td = Path(temp_dir)
+                td.mkdir(parents=True, exist_ok=True)
+                td_sql = td.resolve().as_posix().replace("'", "''")
+                con.execute(f"SET temp_directory = '{td_sql}'")
+
+            for rel_dir in sorted(shard_dirs):
+                shards = sorted(shard_dirs[rel_dir])
+                target_path = base_dir / rel_dir / "part.parquet"
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = target_path.with_suffix(".parquet.tmp")
+
+                select_parts: list[str] = []
+                if target_path.is_file():
+                    existing_sql = self._sql_file_list([target_path])
+                    select_parts.append(
+                        f"SELECT {_proj_for(existing_sql)}, 0 AS _prio, '' AS _fname "
+                        f"FROM read_parquet({existing_sql}, union_by_name=true)"
+                    )
+
+                shard_sql = self._sql_file_list(shards)
+                select_parts.append(
+                    f"SELECT {_proj_for(shard_sql)}, 1 AS _prio, filename AS _fname "
+                    f"FROM read_parquet({shard_sql}, union_by_name=true, filename=true)"
+                )
+
+                union_sql = " UNION ALL BY NAME ".join(select_parts)
+                tmp_sql = tmp_path.resolve().as_posix().replace("'", "''")
+                con.execute(
+                    f"COPY ("
+                    f"  WITH combined AS ({union_sql}) "
+                    f"  SELECT {final_cols_sql} "
+                    f"  FROM combined "
+                    f"  QUALIFY ROW_NUMBER() OVER ("
+                    f"      PARTITION BY composite_ticker, effective_date, constituent_key "
+                    f"      ORDER BY _prio DESC, _fname DESC"
+                    f"  ) = 1 "
+                    f"  ORDER BY composite_ticker, effective_date, constituent_key"
+                    f") TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {self.row_group_size})"
+                )
+                os.replace(tmp_path, target_path)
+                for shard in shards:
+                    shard.unlink(missing_ok=True)
+                written += 1
+                logger.info("Compacted %d ETF constituent shard(s) -> %s", len(shards), target_path)
+        finally:
+            con.close()
         return written
 
     def write_etf_nav_flows(self, df: pd.DataFrame) -> list[Path]:
@@ -730,17 +861,7 @@ class DataLake:
 
         prune_start = effective_date if effective_date is not None else start
         prune_end = effective_date if effective_date is not None else end
-
-        if etfs:
-            files: list[Path] = []
-            for etf in etfs:
-                etf_dir = base_dir / f"composite_ticker={etf}"
-                if etf_dir.is_dir():
-                    files.extend(_collect_pruned_parquet_files(etf_dir, start=prune_start, end=prune_end))
-            files = sorted(files)
-        else:
-            files = _collect_pruned_parquet_files(base_dir, start=prune_start, end=prune_end)
-
+        files = _collect_pruned_parquet_files(base_dir, start=prune_start, end=prune_end)
         if not files:
             return pd.DataFrame()
 
@@ -748,15 +869,24 @@ class DataLake:
         sym_list = [s.strip().upper() for s in constituent_tickers if s and str(s).strip()] if constituent_tickers else []
 
         if effective_date is None and start is None and end is None:
-            sym_clauses = ["1=1"]
+            src_clauses = ["1=1"]
             params: list[Any] = []
+            if etfs:
+                placeholders = ", ".join(["?"] * len(etfs))
+                src_clauses.append(f"composite_ticker IN ({placeholders})")
+                params.extend(etfs)
+            src_where = " AND ".join(src_clauses)
+
+            sym_clauses = ["1=1"]
             if sym_list:
                 placeholders = ", ".join(["?"] * len(sym_list))
                 sym_clauses.append(f"s.constituent_ticker IN ({placeholders})")
                 params.extend(sym_list)
             where_sql = " AND ".join(sym_clauses)
+
             sql = (
-                f"WITH src AS (SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true)), "
+                f"WITH src AS (SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true) "
+                f"WHERE {src_where}), "
                 "latest AS (SELECT composite_ticker, MAX(effective_date) AS max_dt FROM src GROUP BY composite_ticker) "
                 "SELECT s.* FROM src s JOIN latest l "
                 "ON s.composite_ticker = l.composite_ticker AND s.effective_date = l.max_dt "
@@ -767,6 +897,10 @@ class DataLake:
 
         clauses = ["1=1"]
         params = []
+        if etfs:
+            placeholders = ", ".join(["?"] * len(etfs))
+            clauses.append(f"composite_ticker IN ({placeholders})")
+            params.extend(etfs)
         if effective_date is not None:
             clauses.append("effective_date = ?")
             params.append(effective_date)
@@ -827,9 +961,9 @@ class DataLake:
         end: Optional[str] = None,
     ) -> pd.DataFrame:
         """Read daily ETF NAV/flow series for an ETF and optional date window."""
-        if not self._dataset_files("etf_nav_flows"):
+        files = _collect_pruned_parquet_files(self.root / "etf_nav_flows", start=start, end=end)
+        if not files:
             return pd.DataFrame()
-        self._register_views(datasets=("etf_nav_flows",))
 
         clauses = ["composite_ticker = ?"]
         params: list[Any] = [composite_ticker.upper()]
@@ -840,8 +974,12 @@ class DataLake:
             clauses.append("effective_date <= ?")
             params.append(end)
 
+        file_list = self._sql_file_list(files)
         where_sql = " AND ".join(clauses)
-        sql = f"SELECT * FROM etf_nav_flows WHERE {where_sql} ORDER BY effective_date"
+        sql = (
+            f"SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true) "
+            f"WHERE {where_sql} ORDER BY effective_date"
+        )
         return self.connection.execute(sql, params).df()
 
     def read_shares_outstanding(
