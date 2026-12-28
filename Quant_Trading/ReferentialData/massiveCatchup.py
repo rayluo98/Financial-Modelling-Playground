@@ -64,7 +64,7 @@ PHASE_SPECS: dict[str, dict[str, Any]] = {
     "day_raw": {"timespan": "day", "adjusted": False, "flush_every": 10},
     "hour_raw": {"timespan": "hour", "adjusted": False, "flush_every": 10},
     "hour_adj": {"timespan": "hour", "adjusted": True, "flush_every": 10},
-    "minute_raw": {"timespan": "minute", "adjusted": False, "flush_every": 2},
+    "minute_raw": {"timespan": "minute", "adjusted": False, "flush_every": 20},
 }
 
 
@@ -222,7 +222,7 @@ def fetch_ticker_aggs(
 
 
 def discover_phase_tickers(lake: DataLake, phase: str) -> list[str]:
-    """Discover existing tickers in the lake for a catchup phase (fast single-partition lookup)."""
+    """Discover existing tickers across all lake partitions for a catchup phase."""
     spec = PHASE_SPECS[phase]
     adj_tag = "true" if spec["adjusted"] else "false"
     base_dir = lake.root / "market_bars" / f"timespan={spec['timespan']}" / f"adjusted={adj_tag}"
@@ -232,11 +232,9 @@ def discover_phase_tickers(lake: DataLake, phase: str) -> list[str]:
     if not files:
         return []
 
-    # Use the latest partition for minute bars to avoid scanning 60+ monthly files at startup.
-    target_files = [files[-1]] if spec["timespan"] == "minute" else files
-    file_list = lake._sql_file_list(target_files)
+    file_list = lake._sql_file_list(files)
     df = lake.connection.execute(
-        f"SELECT DISTINCT ticker FROM read_parquet({file_list}) ORDER BY ticker"
+        f"SELECT DISTINCT ticker FROM read_parquet({file_list}, union_by_name=true) ORDER BY ticker"
     ).df()
     tickers = sorted({str(t).strip().upper() for t in df["ticker"].tolist() if t and str(t).strip()})
 

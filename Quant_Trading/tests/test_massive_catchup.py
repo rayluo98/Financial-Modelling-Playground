@@ -160,6 +160,27 @@ class TestMassiveCatchup(unittest.TestCase):
         self.assertEqual(session.get.call_count, 2)
         self.assertEqual(sleeps, [5.0])
 
+    def test_discover_phase_tickers_scans_all_minute_partitions_and_prioritizes_etfs(self) -> None:
+        import pandas as pd
+        from ReferentialData.massiveCatchup import discover_phase_tickers
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with DataLake(tmpdir) as lake:
+                lake.write_bars(
+                    pd.DataFrame(
+                        [
+                            {"ticker": "AAPL", "ts": "2024-12-30T15:00:00Z", "close": 250.0},
+                            {"ticker": "MSFT", "ts": "2024-12-30T15:00:00Z", "close": 420.0},
+                            {"ticker": "SPY", "ts": "2024-12-30T15:00:00Z", "close": 590.0},
+                            {"ticker": "ZZZ", "ts": "2025-01-02T15:00:00Z", "close": 10.0},
+                        ]
+                    ),
+                    timespan="minute",
+                    adjusted=False,
+                )
+                tickers = discover_phase_tickers(lake, "minute_raw")
+                self.assertEqual(tickers, ["SPY", "AAPL", "MSFT", "ZZZ"])
+
 
 if __name__ == "__main__":
     unittest.main()
