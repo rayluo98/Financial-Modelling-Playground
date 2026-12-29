@@ -140,9 +140,11 @@ See [`deploy/docker-compose.yml`](deploy/docker-compose.yml), [`deploy/Dockerfil
 | [`configLoader.py`](configLoader.py) | Unified environment-driven `StorageConfig` |
 | [`deploy/`](deploy/) | Read-only Docker + optional TLS reverse-proxy templates |
 | [`CMakeLists.txt`](CMakeLists.txt) & [`C2Py/`](C2Py/) | Native C++17 `pybind11` extension (`_quant_core`: `path_signatures`, `filtering`, `stats`) |
-| [`BetaModels/`](BetaModels/) | Beta calibration & correlation bucketing (uses `open_data_store()` + `_quant_core.stats`) |
+| [`BetaModels/`](BetaModels/) | Beta calibration, correlation bucketing & RMT factor bridge (uses `open_data_store()` + `_quant_core.stats`) |
 | [`DataAnalysis/`](DataAnalysis/) | Returns EDA + pure C++17 `stats_core` (Hurst, rolling Hurst, pairwise beta/corr, rolling OLS) |
-| [`Factor Modeling/`](Factor%20Modeling/) | Replication arb & factor modeling research |
+| [`FactorModeling/`](FactorModeling/) | HRT linear factor risk & Woodbury precision engine, Marchenko-Pastur + Tracy-Widom + BBP RMT eigenportfolio filtering, 2-week ($H=10\text{d}$) OU residual stat-arb engine, Purged/CPCV & Newey-West HAC validation |
+| [`Factor Modeling/`](Factor%20Modeling/) | Barra WLS tracking-error engine (`Denice/Barra_Risk.py`) & purged replication arb (`SubstitutionDensity/ReplicationArb.py`) |
+| [`FormalVerification/`](FormalVerification/) | Lean 4 machine-checked proofs (zero `sorry`, zero custom axioms): `LinearFactorRMTBlueprint.lean` |
 | [`Filtering/`](Filtering/) | Pure C++17 `kalman_core` (1D & 2D Joseph-form Kalman filters + log-likelihood) |
 | [`PathSignatures/`](PathSignatures/) | Pure C++17 `p_metric` (p-variation & norm) + path signatures |
 | [`OptimizationEngine/`](OptimizationEngine/) | MIP & numerical optimization |

@@ -12,6 +12,7 @@ import yfinance as yf
 import logging
 import itertools
 from pathlib import Path
+from typing import Optional
 
 from configLoader import StorageConfig
 from ReferentialData.dataStore import open_data_store
@@ -48,7 +49,12 @@ class BetaCovFactory(BetaFactory):
         corr = np.cov(totalUniverse,rowvar=False)
         cols = totalUniverse.columns
         beta = estimate_coef(totalUniverse[[cols[0]]], totalUniverse[[cols[1]]])
-        return beta[1][ticker_universe.columns[0]], corr
+        beta_val = beta[1][ticker_universe.columns[0]]
+        if self._beta is None:
+            self._beta = {}
+        if isinstance(self._beta, dict):
+            self._beta[ticker_universe.columns[0]] = float(beta_val)
+        return beta_val, corr
     
     ### output is betas + correlations (native C++ pairwise masked pass)
     def calcBetaFromUniverse(self, min_obs: int = 2):
@@ -87,13 +93,34 @@ class BetaCovFactory(BetaFactory):
         return None
 
     def _loadUniverse(self, df: pd.DataFrame):
-        # self._universe = df[df.columns != ]
-        return None
+        bm_cols = set(self._benchmark.columns) if isinstance(self._benchmark, pd.DataFrame) else set()
+        keep_cols = [c for c in df.columns if c not in bm_cols]
+        self._universe = df[keep_cols].copy()
+        return self._universe
     
-    def calculateBetaPairs(ticker_universe: pd.DataFrame):
-        return None
+    def calculateBetaPairs(self, ticker_universe: Optional[pd.DataFrame] = None, min_obs: int = 2):
+        if ticker_universe is not None:
+            self._loadUniverse(ticker_universe)
+        return self.calcBetaFromUniverse(min_obs=min_obs)
 
-    @abstractmethod
+    def fitRMTFactorModel(
+        self,
+        holding_horizon: int = 10,
+        method: str = "clip_bulk",
+        ewma_half_life: float = 63.0,
+    ):
+        """Build an RMT-filtered HRT LinearFactorRiskModel from the loaded universe."""
+        if self._universe is None or self._universe.empty:
+            raise ValueError("Universe is empty; call joinUniverse or _loadUniverse first.")
+        from FactorModeling.estimators import StatisticalRMTFactorEstimator
+
+        est = StatisticalRMTFactorEstimator(
+            method=method,  # type: ignore[arg-type]
+            ewma_half_life=ewma_half_life,
+            holding_horizon=holding_horizon,
+        )
+        return est.fit(self._universe)
+
     def getBeta(self):
         return self._beta
     

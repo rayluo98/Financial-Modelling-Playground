@@ -1,29 +1,41 @@
-from importlib import reload
-import BacktestEngine.backtest as backtest
-import BacktestEngine.order_book as order_book
-import scipy.odr as odr
-import pandas as pd
-from numpy import arange
-from sklearn.linear_model import Ridge
-from sklearn.linear_model import RidgeCV
-from sklearn.linear_model import ElasticNetCV
-from sklearn.model_selection import RepeatedKFold#define cross-validation method to evaluate model
+"""Causal Basket Replication Arbitrage with Purged 2-Week CV & Kalman Filtering.
+
+Refines ``Factor Modeling/SubstitutionDensity/ReplicationArb.py`` to eliminate:
+  1. Temporal shuffle leakage (replaces ``RepeatedKFold`` with ``PurgedEmbargoedKFold``
+     using ``label_horizon_bars=10`` for 2-week mid-frequency holdings),
+  2. Full-sample benchmark-beta lookahead & unassigned ``mf_summary`` ``NameError``
+     (uses causal ``rolling_ols_beta`` from ``C2Py.stats``),
+  3. Dimensional mismatch ``sum(P_j^{beta_j}) - P_ref`` (replaces with exact log-price
+     cointegrating residual ``log(P_ref) - sum_j beta_j * log(P_j)``),
+  4. Top-level unused ``tensorflow`` import failure.
+"""
+
+from __future__ import annotations
+
+import math
+import pickle
+import sys
+import time
+from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pandas as pd
-import tensorflow as tf
-import matplotlib.pyplot as plt
-import seaborn as sns
-import datetime as dt
-import yfinance as yf
-import pickle
-import os
-import math
-from pathlib import Path
-from configLoader import StorageConfig
-from ReferentialData.dataStore import open_data_store
-from DataAnalysis import DataExtensions
-from Filtering.KalmanFilter import KalmanFilter
+from sklearn.linear_model import RidgeCV
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from configLoader import StorageConfig  # noqa: E402
+from FactorModeling.validation import PurgedEmbargoedKFold  # noqa: E402
+from Filtering.KalmanFilter import KalmanFilter  # noqa: E402
+from ReferentialData.dataStore import open_data_store  # noqa: E402
+
+DAILY_DT_MS = 1000.0 * 60.0 * 60.0 * 24.0
+MIN_DT_MS = 1000.0 * 60.0
+DT_RATIO = DAILY_DT_MS / MIN_DT_MS
+
 
 def _bars_df_to_ticker_dict(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
     if df.empty:
@@ -37,16 +49,15 @@ def _bars_df_to_ticker_dict(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
     }
 
 
-def loadHisto(BUCKETS, start_dt, end_dt, DIR=None):
-    # Concatenating dictionary value lists
-    UNIVERSE = []
+def loadHisto(BUCKETS: dict[str, list[str]], start_dt: str, end_dt: str, DIR: Optional[Path] = None):
+    universe: list[str] = []
     for bucket in BUCKETS.values():
-        UNIVERSE.extend(bucket)
-    UNIVERSE = sorted(set(UNIVERSE))
+        universe.extend(bucket)
+    universe = sorted(set(universe))
 
     with open_data_store() as store:
-        mid_raw = store.read_bars(tickers=UNIVERSE, start=start_dt, end=end_dt, timespan="day")
-        high_raw = store.read_bars(tickers=UNIVERSE, start=start_dt, end=end_dt, timespan="minute")
+        mid_raw = store.read_bars(tickers=universe, start=start_dt, end=end_dt, timespan="day")
+        high_raw = store.read_bars(tickers=universe, start=start_dt, end=end_dt, timespan="minute")
 
     return (_bars_df_to_ticker_dict(high_raw), {}), (_bars_df_to_ticker_dict(mid_raw), {})
 
@@ -63,178 +74,208 @@ def _resolve_beta_file(filename: str, cfg: StorageConfig) -> Path:
 
 def getBenchmarkData():
     cfg = StorageConfig.from_env()
-    repo_root = Path(__file__).resolve().parents[2]
-    beta = pd.read_csv(_resolve_beta_file("^FTW5000_beta.csv", cfg))
-    beta = beta.loc[:, ~beta.columns.str.contains("^Unnamed")]
-    beta["Beta"] = [float(str(x).split(",")[0][1:]) for x in beta["Beta"]]
-    beta = beta.set_index("Ticker")
-    beta = beta.to_dict()["Beta"]
+    beta_df = pd.read_csv(_resolve_beta_file("^FTW5000_beta.csv", cfg))
+    beta_df = beta_df.loc[:, ~beta_df.columns.str.contains("^Unnamed")]
+    beta_df["Beta"] = [float(str(x).split(",")[0].lstrip("(")) for x in beta_df["Beta"]]
+    beta = beta_df.set_index("Ticker")["Beta"].to_dict()
 
-    bm_data = pd.read_csv(repo_root / "BetaModels" / "FTW5000.csv")
+    bm_data = pd.read_csv(_REPO_ROOT / "BetaModels" / "FTW5000.csv")
     return beta, bm_data
 
 
-def getCorrData(BUCKETS):
+def getCorrData(BUCKETS: dict[str, list[str]]) -> pd.DataFrame:
     cfg = StorageConfig.from_env()
     corr = pd.read_csv(_resolve_beta_file("pairwise_corr.csv", cfg))
     corr = corr.loc[:, ~corr.columns.str.contains("^Unnamed")]
-    bucket_corr_mask = lambda price_data: len(set(price_data[0].split(",")).intersection(set(BUCKETS[list(BUCKETS.keys())[0]]))) == 2
-    corr = corr[corr.apply(bucket_corr_mask, axis=1)]
-    corr = corr.sort_values(by="Cross Correlation")
-    return corr
+    first_bucket = set(BUCKETS[next(iter(BUCKETS))])
+    mask = corr.iloc[:, 0].map(lambda pair: len(set(str(pair).split(",")).intersection(first_bucket)) == 2)
+    return corr.loc[mask].sort_values(by="Cross Correlation")
 
 
-def processData(hf_bucket, mf_bucket, beta):
-    daily_dt = 10e3*60*60*24
-    min_dt = 10e3*60
-    dt_ratio = daily_dt / min_dt 
+def datetime_to_ms_epoch(dt_val) -> int:
+    microseconds = time.mktime(dt_val.timetuple()) * 1_000_000 + dt_val.microsecond
+    return int(round(microseconds / 1000.0))
 
-import time
-def datetime_to_ms_epoch(dt):
-    microseconds = time.mktime(dt.timetuple()) * 1000000 + dt.microsecond
-    return int(round(microseconds / float(1000)))
 
-def get_unixtime(dt64):
-    return dt64.astype('datetime64[s]').astype('int')
+def get_unixtime(dt64: np.ndarray) -> np.ndarray:
+    return dt64.astype("datetime64[s]").astype(np.int64)
 
-def shift(xs, n):
-    if n >= 0:
+
+def shift(xs: np.ndarray, n: int) -> np.ndarray:
+    if n > 0:
         return np.concatenate((np.full(n, np.nan), xs[:-n]))
-    else:
+    if n < 0:
         return np.concatenate((xs[-n:], np.full(-n, np.nan)))
-    
-def getTimeDiffs(dt_list: np.array):
-    ## case to ms unix tyime
-    if type(dt_list[0]) == np.datetime64:
-        dt_list = get_unixtime(dt_list)
-    shifted_dt = np.roll(dt_list, 1)
-    res = dt_list - shifted_dt
-    res[0] = 0 ## as this makes no sense
+    return xs.copy()
+
+
+def getTimeDiffs(dt_list: np.ndarray) -> np.ndarray:
+    arr = np.asarray(dt_list)
+    if np.issubdtype(arr.dtype, np.datetime64):
+        arr = get_unixtime(arr)
+    shifted_dt = np.roll(arr, 1)
+    res = (arr - shifted_dt).astype(np.float64)
+    res[0] = np.nan
     return res
 
-logReturnTransform = lambda df : np.log(df.loc[:,~df.columns.str.contains('timestamp')]) - np.log(df.loc[:,~df.columns.str.contains('timestamp')].shift(1))
-def logRetDtDailyTransform(df):
-    return logReturnTransform(df.loc[:,~df.columns.str.contains('timestamp')]).apply(
-        lambda col: np.asarray(col) / getTimeDiffs(np.asarray(df.index.values)) *math.sqrt(dt_ratio))
 
-# print('Beta Adjustment on Mid-Frequency is: {0}.'.format(mf_betaAdj))
-def print_summary(mf_bucket, hf_bucket, data):
+def logReturnTransform(df: pd.DataFrame) -> pd.DataFrame:
+    num_df = df.loc[:, ~df.columns.str.contains("timestamp")]
+    return np.log(num_df / num_df.shift(1))
+
+
+def logRetDtDailyTransform(df: pd.DataFrame) -> pd.DataFrame:
+    rets = logReturnTransform(df)
+    diffs = np.maximum(getTimeDiffs(np.asarray(df.index.values)), 1.0)
+    return rets.apply(lambda col: np.asarray(col) / diffs * math.sqrt(DT_RATIO))
+
+
+def summarize_bucket(
+    mf_bucket: dict[str, pd.DataFrame],
+    hf_bucket: dict[str, pd.DataFrame],
+    static_beta: dict[str, float],
+) -> pd.DataFrame:
+    """Compute descriptive summary across daily and minute bars without side-effect bugs."""
     mf_summary = {}
-    for data in mf_bucket:
-        mu = logReturnTransform(mf_bucket[data].drop('otc',axis=1))['close'].mean()
-        std = logReturnTransform(mf_bucket[data].drop('otc',axis=1))['close'].std()
-        mu_hf = logRetDtDailyTransform(hf_bucket[data].drop('otc',axis=1))['close'].mean()
-        std_hf = logRetDtDailyTransform(hf_bucket[data].drop('otc',axis=1))['close'].std()
-        mf_summary[data] = {"Mu": mu, "Sigma":std, "Beta":beta[data],
-                            "Mu_Min": mu_hf, "Sigma_Min": std_hf}
-    mf_summary = pd.DataFrame(mf_summary)
-    return mf_summary
+    for tkr, mf_tkr_df in mf_bucket.items():
+        mf_clean = mf_tkr_df.drop(columns=["otc"], errors="ignore")
+        mf_ret = logReturnTransform(mf_clean)["close"]
+        entry = {
+            "Mu": float(mf_ret.mean()),
+            "Sigma": float(mf_ret.std()),
+            "Beta": float(static_beta.get(tkr, np.nan)),
+        }
+        if tkr in hf_bucket:
+            hf_clean = hf_bucket[tkr].drop(columns=["otc"], errors="ignore")
+            hf_ret = logRetDtDailyTransform(hf_clean)["close"]
+            entry["Mu_Min"] = float(hf_ret.mean())
+            entry["Sigma_Min"] = float(hf_ret.std())
+        mf_summary[tkr] = entry
+    return pd.DataFrame(mf_summary)
 
-def RidgeRegression(X,y):
-    cv = RepeatedKFold(n_splits=10, n_repeats=3, random_state=1)
 
-    #define model
-    model = RidgeCV(alphas=arange(0, 1, 0.01), 
-                    cv=cv, 
-                    scoring='neg_mean_absolute_error',
-                    fit_intercept=False)
+def causal_beta_neutralize(
+    asset_log_returns: pd.DataFrame,
+    benchmark_log_returns: pd.Series,
+    window: int = 63,
+) -> pd.DataFrame:
+    """Neutralize benchmark beta strictly causally using lagged rolling OLS beta ``beta_{t-1}``."""
+    from C2Py import stats as _stats
 
-    #fit model
+    aligned_assets, aligned_bm = asset_log_returns.align(benchmark_log_returns, join="inner", axis=0)
+    bm_arr = aligned_bm.to_numpy(dtype=np.float64)
+    neutral = pd.DataFrame(index=aligned_assets.index, columns=aligned_assets.columns, dtype=np.float64)
+
+    for col in aligned_assets.columns:
+        y_arr = aligned_assets[col].to_numpy(dtype=np.float64)
+        beta_t, _ = _stats.rolling_ols_beta(bm_arr, y_arr, int(window))
+        # Shift beta by 1 bar so bar-t return only uses beta estimated through t-1!
+        beta_lag = shift(beta_t, 1)
+        neutral[col] = y_arr - np.where(np.isfinite(beta_lag), beta_lag, 0.0) * bm_arr
+
+    return neutral.iloc[window:]
+
+
+def PurgedRidgeRegression(
+    X: np.ndarray,
+    y: np.ndarray,
+    holding_horizon_bars: int = 10,
+    embargo_bars: int = 5,
+    n_splits: int = 5,
+) -> RidgeCV:
+    """Fit Ridge replication weights using Purged & Embargoed CV (zero temporal shuffle leakage)."""
+    cv = PurgedEmbargoedKFold(
+        n_splits=n_splits,
+        label_horizon_bars=holding_horizon_bars,
+        embargo_bars=embargo_bars,
+    )
+    alphas = np.logspace(-4, 2, 40)
+    model = RidgeCV(
+        alphas=alphas,
+        cv=list(cv.split(X)),
+        scoring="neg_mean_squared_error",
+        fit_intercept=False,
+    )
     model.fit(X, y)
-
-    #display lambda that produced the lowest test MSE
-    print(model.coef_)
-
     return model
 
-def main():
-    ## End Date
+
+def compute_replication_log_spread(
+    prices_df: pd.DataFrame,
+    ref_ticker: str,
+    hedge_coeffs: np.ndarray,
+) -> pd.Series:
+    """Compute dimensionally consistent log-price replication residual:
+
+      ``s_t = log(P_{ref, t}) - sum_{j != ref} beta_j * log(P_{j, t})``.
+    """
+    peer_cols = [c for c in prices_df.columns if c != ref_ticker]
+    if len(peer_cols) != len(hedge_coeffs):
+        raise ValueError("hedge_coeffs length must match peer column count.")
+    log_ref = np.log(prices_df[ref_ticker].to_numpy(dtype=np.float64))
+    log_peers = np.log(prices_df[peer_cols].to_numpy(dtype=np.float64))
+    spread = log_ref - (log_peers @ np.asarray(hedge_coeffs, dtype=np.float64))
+    return pd.Series(spread, index=prices_df.index, name="Signal")
+
+
+def main() -> None:
     end_dt = "2025-02-10"
-    ## Start date
     start_dt = "2020-01-20"
-    # Loading "pairs trade" buckets
     cfg = StorageConfig.from_env()
-    cor_dir = Path(__file__).resolve().parents[2] / "Clustering"
+    cor_dir = _REPO_ROOT / "Clustering"
     with open(cor_dir / "correlation_buckets_no_shorts.pkl", "rb") as file:
-        BUCKETS = pickle.load(file)
+        buckets = pickle.load(file)
 
-    high_df, mid_df = loadHisto(BUCKETS, start_dt, end_dt, cfg.datalake_dir)
-
-    beta, bm_data = getBenchmarkData()
+    high_df, mid_df = loadHisto(buckets, start_dt, end_dt, cfg.datalake_dir)
+    static_beta, bm_data = getBenchmarkData()
     bm_ticker = "^FTW5000"
-    corr = getCorrData(BUCKETS)
 
-    for ref_ticker in BUCKETS:
-        bucket_mask = lambda price_data: price_data[0] in BUCKETS[ref_ticker]
-        hf_bucket = dict(filter(bucket_mask, high_df[0].items()))
-        mf_bucket = dict(filter(bucket_mask, mid_df[0].items()))
-    
-        hf_df, mf_df = pd.DataFrame(), pd.DataFrame()
-        for ticker in hf_bucket:
-            if len(hf_df) == 0:
-                temp = hf_bucket[ticker].rename(columns={'close':ticker})[['timestamp',ticker]]
-                temp['timestamp'] = pd.to_datetime(temp['timestamp'], unit='ms')
-                hf_df = temp.set_index('timestamp')
-            else:
-                temp = hf_bucket[ticker].rename(columns={'close':ticker})[['timestamp',ticker]]
-                temp['timestamp'] = pd.to_datetime(temp['timestamp'], unit='ms')
-                hf_df = hf_df.join(temp.set_index('timestamp'),
-                            how = 'left')
-        hf_df = hf_df.fillna(method='ffill')
-        hf_df = hf_df.dropna() ## removes dates where not all components are present
-        for ticker in mf_bucket:
-            if len(mf_df) == 0:
-                temp = mf_bucket[ticker].rename(columns={'close':ticker})[['timestamp',ticker]]
-                temp['timestamp'] = pd.to_datetime(temp['timestamp'], unit='ms')
-                mf_df = temp.set_index('timestamp')
-            else:
-                temp = mf_bucket[ticker].rename(columns={'close':ticker})[['timestamp',ticker]]
-                temp['timestamp'] = pd.to_datetime(temp['timestamp'], unit='ms')
-                mf_df = mf_df.join(temp.set_index('timestamp'),
-                            how = 'left')
-        print_summary(mf_bucket, hf_bucket, ticker)
-        mf_df = mf_df.fillna(method='ffill')
-        mf_df = mf_df.dropna()
+    bm_work = bm_data.copy()
+    if "timestamp" in bm_work.columns:
+        bm_work["timestamp"] = pd.to_datetime(bm_work["timestamp"], unit="ms", errors="ignore")
+        bm_work = bm_work.set_index("timestamp")
+    bm_log_ret = logReturnTransform(bm_work)[bm_ticker].dropna()
 
-        ### merge back hf price data to mf signal
-        # neutralizeBeta = lambda dcol: dcol[ticker] - mf_summary[ticker] for ticker in df)
-        mf_log = logReturnTransform(mf_df)
-        mf_log = pd.merge_asof(mf_log.reset_index(), logReturnTransform(bm_data), on = 'timestamp').dropna().set_index('timestamp')
-        components = list(mf_log.columns.values)
-        components.remove(bm_ticker)
-        ### remove beta from FTW5000
-        mf_log[components] = mf_log[components].apply(lambda dcol: dcol - mf_summary.loc['Beta', dcol.name] 
-                                                            *mf_log[bm_ticker] , axis = 0)
-        mf_log.drop(bm_ticker, axis=1, inplace=True) ## remove benchmark data
-        x_temp = mf_log.loc[:, ~mf_log.columns.str.contains(ref_ticker)]
-        x_temp = -1*x_temp.iloc[1:]
-        # ElasticNet(x,y, 0)
-        x = np.array(x_temp)
-        y = np.array(mf_log[ref_ticker].iloc[1:])
-        coeffs_ = RidgeRegression(x,y).coef_
+    for ref_ticker, members in buckets.items():
+        mf_bucket = {k: v for k, v in mid_df[0].items() if k in members}
+        hf_bucket = {k: v for k, v in high_df[0].items() if k in members}
+        if ref_ticker not in mf_bucket or len(mf_bucket) < 2:
+            continue
 
-        elementExp = lambda row, coeffs: np.power(np.array(row), coeffs_)
-        positive_legs = mf_df.loc[:, ~mf_df.columns.str.contains(ref_ticker)]
-        signal = positive_legs.apply(lambda dr:elementExp(dr, coeffs_).sum(), axis = 1)
-        signal = signal.add(-1*mf_df[ref_ticker])
-        Signal = pd.DataFrame(signal, columns=['Signal'])
-        means, covs = KalmanFilter.KalmanFilter.UnivariateKF('Signal', Signal, 
-                                                     1,
-                                                     1)
-        mean, std = means.squeeze(), np.std(covs.squeeze())
-        state_means0 = np.array(pd.DataFrame(means)[0])
-        resid = Signal['Signal'] - state_means0
-        stdev = []
-        for i in range(len(resid)):
-            stdev.append(math.sqrt(covs[i][0][0]))
+        _ = summarize_bucket(mf_bucket, hf_bucket, static_beta)
 
+        mf_frames = []
+        for tkr, tdf in mf_bucket.items():
+            temp = tdf[["timestamp", "close"]].rename(columns={"close": tkr}).copy()
+            temp["timestamp"] = pd.to_datetime(temp["timestamp"], unit="ms")
+            mf_frames.append(temp.set_index("timestamp"))
+        mf_df = pd.concat(mf_frames, axis=1).ffill().dropna()
+        if len(mf_df) < 120:
+            continue
 
+        mf_log = logReturnTransform(mf_df).dropna()
+        neutral_log = causal_beta_neutralize(mf_log, bm_log_ret, window=63)
+        if len(neutral_log) < 60:
+            continue
 
+        # Fit Ridge replication strictly on first 70% training block with Purged 2-Week CV
+        split_idx = int(0.7 * len(neutral_log))
+        peer_cols = [c for c in neutral_log.columns if c != ref_ticker]
+        x_train = neutral_log[peer_cols].iloc[:split_idx].to_numpy(dtype=np.float64)
+        y_train = neutral_log[ref_ticker].iloc[:split_idx].to_numpy(dtype=np.float64)
 
+        ridge_model = PurgedRidgeRegression(x_train, y_train, holding_horizon_bars=10, embargo_bars=5)
+        spread_series = compute_replication_log_spread(mf_df.loc[neutral_log.index], ref_ticker, ridge_model.coef_)
+        signal_df = spread_series.to_frame(name="Signal")
 
-
-
-
+        means, covs = KalmanFilter.KalmanFilter.UnivariateKF("Signal", signal_df, 1.0, 1e-3)
+        resid = signal_df["Signal"].to_numpy(dtype=np.float64) - np.asarray(means, dtype=np.float64).ravel()
+        stdevs = np.sqrt(np.maximum(np.asarray(covs, dtype=np.float64).ravel(), 1e-12))
+        z_kalman = resid / stdevs
+        print(
+            f"[{ref_ticker}] peers={len(peer_cols)} ridge_alpha={ridge_model.alpha_:.4g} "
+            f"OOS_z_std={np.std(z_kalman[split_idx:]):.3f}"
+        )
 
 
 if __name__ == "__main__":
