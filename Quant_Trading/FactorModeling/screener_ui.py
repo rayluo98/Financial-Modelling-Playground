@@ -86,7 +86,7 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
               LONG-ONLY · 0% MARGIN
             </span>
             <span class="inline-flex items-center text-xs font-mono-num px-2.5 py-0.5 rounded-full bg-amber-950/70 text-amber-300 border border-amber-700/50">
-              MIN 2W HOLD · MAX 5 ADDS / 20 POS
+              MIN 10 CAL DAYS · MAX 5 ADDS / 20 POS
             </span>
             <span id="badge-regime" class="inline-flex items-center text-xs font-mono-num px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
               REGIME: -
@@ -95,7 +95,7 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
           <div class="text-xs font-mono-num text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1">
             <span>Signal Close: <strong id="lbl-asof" class="text-slate-200">-</strong> (16:00 ET)</span>
             <span>New Adds Entry: <strong id="lbl-exec" class="text-emerald-300">-</strong></span>
-            <span>2W Exit Eligible: <strong id="lbl-exit" class="text-amber-300">-</strong></span>
+            <span>10 Cal-Day Exit Eligible: <strong id="lbl-exit" class="text-amber-300">-</strong></span>
             <span>Data Version: <strong id="lbl-ver" class="text-slate-300">v-</strong></span>
           </div>
         </div>
@@ -301,7 +301,7 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
         <div class="px-4 py-2.5 border-b border-amber-800/50 flex items-center justify-between">
           <div class="flex items-center gap-2">
             <span class="w-2.5 h-2.5 rounded-sm bg-amber-400"></span>
-            <h2 class="text-xs sm:text-sm font-bold text-amber-300">Eligible Exits Today (Sell at 15:40 ET · Held &ge; 2 Weeks &amp; Weakest / Displaced)</h2>
+            <h2 class="text-xs sm:text-sm font-bold text-amber-300">Eligible Exits Today (Sell at 15:40 ET · Held &ge; 10 Calendar Days &amp; Weakest / Displaced)</h2>
           </div>
           <span id="lbl-exits-count" class="text-xs font-mono-num text-amber-300"></span>
         </div>
@@ -329,7 +329,7 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
         <div class="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-emerald-950/15">
           <div class="flex items-center gap-2">
             <span class="w-2.5 h-2.5 rounded-sm bg-emerald-400"></span>
-            <h2 class="text-sm font-bold text-emerald-300">Active Long-Only Rolling Book (New Adds at 09:40 ET + Staggered 2W Holdings)</h2>
+            <h2 class="text-sm font-bold text-emerald-300">Active Long-Only Rolling Book (New Adds at 09:40 ET + Staggered 10 Cal-Day Holdings)</h2>
           </div>
           <span id="lbl-book-summary" class="text-xs font-mono-num text-emerald-300/90">-</span>
         </div>
@@ -391,12 +391,12 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-2.5">
           <div>
             <h2 class="text-sm font-bold text-slate-100">4-Week Cluster Evolution: RMT Latent Groupings vs. Audited DBSCAN Return Clusters</h2>
-            <p id="evo-subtitle" class="text-xs font-mono-num text-slate-400 mt-0.5">Procrustes-aligned 2D return-correlation map · Highlighted rings &amp; trails = your active rolling book</p>
+            <p id="evo-subtitle" class="text-xs font-mono-num text-slate-400 mt-0.5">Matched 2D cluster geometry with shaded group envelopes · White rings &amp; trails = your active book</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <div class="inline-flex rounded-md border border-slate-700 overflow-hidden text-xs">
-              <button id="btn-evo-rmt" class="px-2.5 py-1 bg-purple-500/25 text-purple-200 font-semibold">Color: RMT Groupings</button>
-              <button id="btn-evo-ret" class="px-2.5 py-1 bg-slate-900 text-slate-400 hover:text-slate-200">Color: DBSCAN Return Clusters</button>
+              <button id="btn-evo-rmt" class="px-2.5 py-1 bg-purple-500/25 text-purple-200 font-semibold">View: RMT Latent Groups</button>
+              <button id="btn-evo-ret" class="px-2.5 py-1 bg-slate-900 text-slate-400 hover:text-slate-200">View: DBSCAN Return Groups</button>
             </div>
             <button id="btn-evo-play" class="px-3 py-1 text-xs font-semibold rounded-md bg-sky-600/25 hover:bg-sky-600/40 text-sky-200 border border-sky-500/50">
               &#9654; Play 4W
@@ -404,10 +404,10 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-center">
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
           <div class="xl:col-span-8 space-y-2">
             <div class="relative">
-              <canvas id="cv-cluster-evo" class="w-full h-[340px] rounded-lg bg-[#070b13] border border-slate-800/80"></canvas>
+              <canvas id="cv-cluster-evo" class="w-full h-[380px] rounded-lg bg-[#070b13] border border-slate-800/80"></canvas>
               <div id="evo-tooltip" class="hidden pointer-events-none absolute z-20 px-2.5 py-1.5 rounded bg-slate-950/95 border border-slate-700 text-[11px] font-mono-num text-slate-200 shadow-lg"></div>
             </div>
             <div class="flex flex-wrap items-center gap-3 px-1">
@@ -417,15 +417,21 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
           <div class="xl:col-span-4 space-y-2.5">
-            <div id="evo-metrics" class="grid grid-cols-2 gap-2 text-xs"></div>
-            <div class="card-elev p-3 space-y-1.5 text-xs">
-              <div class="font-semibold text-slate-200">How to Read This Comparison</div>
-              <p class="text-[11px] text-slate-400 leading-relaxed">
-                <strong class="text-purple-300">RMT Groupings</strong> cluster stocks by Marchenko-Pastur filtered residual eigenportfolio loadings (<code class="text-slate-300">RMT_STAT_*</code>).
-                <strong class="text-sky-300">DBSCAN Return Clusters</strong> run our audited internal <code class="text-slate-300">Clustering/DBSCAN.py</code> on 63d Mantegna correlation distance <code class="text-slate-300">&radic;(2(1-&rho;))</code>.
-                <strong class="text-emerald-300">White/emerald rings</strong> mark your active book with 4-week drift trails. Dropping 1W Stability ARI signals an active cluster/regime rotation!
-              </p>
+            <div class="card-elev p-3 space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold text-slate-200">Color Legend &amp; Book Crowding</span>
+                <span id="evo-legend-mode" class="text-[10px] font-mono-num text-purple-300">RMT Space</span>
+              </div>
+              <div id="evo-group-legend" class="space-y-1.5 max-h-[175px] overflow-y-auto pr-1"></div>
             </div>
+            <div class="card-elev p-3 space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold text-amber-300">Cluster Migrations This Week</span>
+                <span class="text-[10px] font-mono-num text-slate-400">Why colors change</span>
+              </div>
+              <div id="evo-migrations" class="space-y-1 max-h-[95px] overflow-y-auto text-[11px] font-mono-num"></div>
+            </div>
+            <div id="evo-metrics" class="grid grid-cols-2 gap-2 text-xs"></div>
           </div>
         </div>
       </div>
@@ -834,7 +840,7 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
       const s = blotter.summary;
       const sn = meta.snapshot;
       $("kpi-pos").textContent = `${s.n_positions} / ${blotter.max_positions} Longs`;
-      $("kpi-pos-sub").textContent = `${s.n_locked} locked (<2W) · ${s.n_eligible_held} held >=2W`;
+      $("kpi-pos-sub").textContent = `${s.n_locked} locked (<10 cal d) · ${s.n_eligible_held} held >=10d`;
 
       $("kpi-actions").textContent = `${fmtUSD(s.today_new_deploy_usd || 0)} / ${fmtUSD(s.max_deploy_usd || 0)}`;
       $("kpi-actions-sub").textContent = `+${s.n_new_adds} Adds / -${s.n_exits} Exits · Cap ${s.max_deploy_pct}% (${blotter.max_adds}/${blotter.max_positions})`;
@@ -1162,6 +1168,18 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
       drawClusterEvoFrame();
     }
 
+    function convexHull2D(pts) {
+      if (pts.length < 3) return pts;
+      const s = [...pts].sort((a, b) => a.x === b.x ? a.y - b.y : a.x - b.x);
+      const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+      const lo = [];
+      for (const p of s) { while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+      const hi = [];
+      for (let i = s.length - 1; i >= 0; i--) { const p = s[i]; while (hi.length >= 2 && cross(hi[hi.length - 2], hi[hi.length - 1], p) <= 0) hi.pop(); hi.push(p); }
+      hi.pop(); lo.pop();
+      return lo.concat(hi);
+    }
+
     function drawClusterEvoFrame() {
       const evo = state.lastClusterEvo;
       if (!evo || !evo.available || !evo.weeks || evo.weeks.length < 2) return;
@@ -1175,8 +1193,14 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
       const w0 = evo.weeks[i0];
       const w1 = evo.weeks[i1];
       const wDisp = evo.weeks[Math.round(pos)];
+      const isRmt = state.evoColorMode === "rmt";
+      const xKey = isRmt ? "x_rmt" : "x_ret";
+      const yKey = isRmt ? "y_rmt" : "y_ret";
 
       $("evo-frame-label").textContent = `${wDisp.label} (${wDisp.date})`;
+      $("evo-legend-mode").textContent = isRmt ? "RMT Residual Space" : "63d Return Space";
+      $("evo-legend-mode").className = `text-[10px] font-mono-num ${isRmt ? "text-purple-300" : "text-sky-300"}`;
+
       $("evo-week-pills").querySelectorAll("button[data-evo-idx]").forEach((btn) => {
         const active = Number(btn.dataset.evoIdx) === Math.round(pos);
         btn.className = active
@@ -1184,14 +1208,48 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
           : "px-1.5 py-0.5 rounded border bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200";
       });
 
+      // Render named Color Legend & Active Book Crowding
+      const groups = (isRmt ? wDisp.rmt_groups : wDisp.ret_groups) || [];
+      $("evo-group-legend").innerHTML = groups.map((g) => {
+        const col = clusterColor(g.id);
+        const bookTag = g.held_count > 0
+          ? `<span class="text-emerald-300 font-bold">${g.held_count} in book</span> <span class="text-slate-400">(${(g.held_tickers || []).slice(0, 4).join(", ")}${g.held_count > 4 ? "…" : ""})</span>`
+          : `<span class="text-slate-500">0 in book</span>`;
+        return `
+          <div class="flex items-start gap-2 text-[11px]">
+            <span class="w-2.5 h-2.5 rounded-full mt-0.5 shrink-0" style="background:${col}"></span>
+            <div class="min-w-0 flex-1">
+              <div class="flex justify-between gap-1 font-mono-num">
+                <span class="text-slate-200 font-semibold truncate">${g.label}</span>
+                <span class="text-slate-400 shrink-0">${g.count} stk</span>
+              </div>
+              <div class="text-[10px] font-mono-num truncate">${bookTag}</div>
+            </div>
+          </div>
+        `;
+      }).join("") || '<div class="text-xs text-slate-500">No groups detected</div>';
+
+      // Render explicit Week-over-Week Cluster Migrations (explains why any node changed color!)
+      const migs = (isRmt ? wDisp.rmt_migrations : wDisp.ret_migrations) || [];
+      if (Math.round(pos) === 0) {
+        $("evo-migrations").innerHTML = '<div class="text-slate-500">Baseline week (W-4) · Scrub forward to see cluster migrations.</div>';
+      } else if (migs.length === 0) {
+        $("evo-migrations").innerHTML = '<div class="text-emerald-400">Zero cluster migrations this week (stable memberships).</div>';
+      } else {
+        $("evo-migrations").innerHTML = migs.slice(0, 6).map((mg) => `
+          <div class="flex items-center justify-between gap-1 ${mg.held ? "text-amber-200 font-semibold" : "text-slate-400"}">
+            <span>${mg.ticker}${mg.held ? " ★" : ""}</span>
+            <span class="truncate text-right">${mg.from_id === -1 ? "Idio" : (isRmt ? "R" : "C") + mg.from_id} &rarr; ${mg.to_id === -1 ? "Idio" : (isRmt ? "R" : "C") + mg.to_id}</span>
+          </div>
+        `).join("");
+      }
+
       const m = wDisp.metrics || {};
       $("evo-metrics").innerHTML = [
         ["RMT vs Return ARI", m.ari_rmt_vs_ret ?? "-", "text-purple-300"],
-        ["RMT vs Return NMI", m.nmi_rmt_vs_ret ?? "-", "text-sky-300"],
-        ["1W Return Stability", m.ret_stability_ari ?? "-", (m.ret_stability_ari ?? 1) < 0.45 ? "text-amber-300" : "text-emerald-300"],
-        ["1W RMT Stability", m.rmt_stability_ari ?? "-", (m.rmt_stability_ari ?? 1) < 0.45 ? "text-amber-300" : "text-emerald-300"],
-        ["DBSCAN Return Clusters", `${m.ret_n_clusters} (Sil ${m.ret_silhouette ?? "-"})`, "text-sky-200"],
-        ["RMT Latent Clusters", `${m.rmt_n_clusters} (Sil ${m.rmt_silhouette ?? "-"})`, "text-purple-200"],
+        ["1W Group Stability", isRmt ? (m.rmt_stability_ari ?? "-") : (m.ret_stability_ari ?? "-"), ((isRmt ? m.rmt_stability_ari : m.ret_stability_ari) ?? 1) < 0.45 ? "text-amber-300" : "text-emerald-300"],
+        ["Active Groups", isRmt ? `${m.rmt_n_clusters} RMT (Sil ${m.rmt_silhouette ?? "-"})` : `${m.ret_n_clusters} Ret (Sil ${m.ret_silhouette ?? "-"})`, isRmt ? "text-purple-200" : "text-sky-200"],
+        ["Unclustered (Idio)", isRmt ? `${m.rmt_noise_pct}%` : `${m.ret_noise_pct}%`, "text-slate-300"],
       ].map(([lbl, val, col]) => `
         <div class="card-elev p-2">
           <div class="text-[10px] text-slate-400">${lbl}</div>
@@ -1200,57 +1258,138 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
       `).join("");
 
       const dpr = window.devicePixelRatio || 1;
-      const w = cv.clientWidth || 640, h = cv.clientHeight || 340;
+      const w = cv.clientWidth || 640, h = cv.clientHeight || 380;
       cv.width = w * dpr; cv.height = h * dpr;
       const ctx = cv.getContext("2d");
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, w, h);
 
-      const pad = 34;
-      const toX = (xv) => pad + ((xv + 1.08) / 2.16) * (w - 2 * pad);
-      const toY = (yv) => pad + ((1.08 - yv) / 2.16) * (h - 2 * pad);
+      const padL = 44, padR = 26, padT = 32, padB = 42;
+      const plotW = w - padL - padR, plotH = h - padT - padB;
+      const toX = (xv) => padL + ((xv + 1.12) / 2.24) * plotW;
+      const toY = (yv) => padT + ((1.12 - yv) / 2.24) * plotH;
 
-      // Subtle quadrant grid
-      ctx.strokeStyle = "#172033";
+      // Crosshair axes
+      ctx.strokeStyle = "#1e293b";
       ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      ctx.moveTo(toX(0), pad / 2); ctx.lineTo(toX(0), h - pad / 2);
-      ctx.moveTo(pad / 2, toY(0)); ctx.lineTo(w - pad / 2, toY(0));
+      ctx.moveTo(toX(0), padT); ctx.lineTo(toX(0), h - padB);
+      ctx.moveTo(padL, toY(0)); ctx.lineTo(w - padR, toY(0));
       ctx.stroke();
+      ctx.setLineDash([]);
 
-      // 4-week motion trails for held book positions up to current frame
+      // Explicit Axis Titles & Sector Pole Labels
+      const ax = (wDisp.axes && (isRmt ? wDisp.axes.rmt : wDisp.axes.ret)) || {};
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.fillStyle = "#94a3b8";
+      ctx.textAlign = "center";
+      ctx.fillText(ax.x_title || (isRmt ? "RMT Residual Axis 1" : "63d Return Correlation Axis 1"), padL + plotW / 2, h - 10);
+      ctx.fillStyle = "#64748b";
+      ctx.textAlign = "left";
+      ctx.fillText(`← ${ax.x_neg || "-"}`, padL, h - 25);
+      ctx.textAlign = "right";
+      ctx.fillText(`${ax.x_pos || "+"} →`, w - padR, h - 25);
+
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#64748b";
+      ctx.fillText(`↑ ${ax.y_pos || "+"}`, padL + plotW / 2, padT - 10);
+      ctx.save();
+      ctx.translate(14, padT + plotH / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(ax.y_title || (isRmt ? "RMT Residual Axis 2" : "63d Return Correlation Axis 2"), 0, 0);
+      ctx.restore();
+      ctx.textAlign = "left";
+
+      // Interpolate current screen coordinates for all stocks
       const nPts = w0.points.length;
+      const curCoords = [];
+      for (let j = 0; j < nPts; j++) {
+        const p0 = w0.points[j], p1 = w1.points[j], pD = wDisp.points[j];
+        const x0 = p0[xKey] ?? p0.x, x1 = p1[xKey] ?? p1.x;
+        const y0 = p0[yKey] ?? p0.y, y1 = p1[yKey] ?? p1.y;
+        curCoords.push({
+          cx: toX(x0 + frac * (x1 - x0)),
+          cy: toY(y0 + frac * (y1 - y0)),
+          cid: isRmt ? pD.rmt_cluster : pD.ret_cluster,
+          pt: pD,
+        });
+      }
+
+      // Draw translucent shaded convex-hull envelopes around each non-noise cluster!
+      const byCluster = new Map();
+      for (const item of curCoords) {
+        if (item.cid < 0) continue;
+        if (!byCluster.has(item.cid)) byCluster.set(item.cid, []);
+        byCluster.get(item.cid).push({ x: item.cx, y: item.cy });
+      }
+      for (const [cid, cPts] of byCluster.entries()) {
+        if (cPts.length < 3) continue;
+        const col = clusterColor(cid);
+        const hull = convexHull2D(cPts);
+        if (hull.length < 3) continue;
+        const meanX = hull.reduce((a, p) => a + p.x, 0) / hull.length;
+        const meanY = hull.reduce((a, p) => a + p.y, 0) / hull.length;
+        // Pad hull slightly outward so dots sit comfortably inside the shaded group region
+        const padded = hull.map((p) => {
+          const dx = p.x - meanX, dy = p.y - meanY;
+          const d = Math.hypot(dx, dy) || 1;
+          return { x: p.x + (dx / d) * 14, y: p.y + (dy / d) * 14 };
+        });
+        ctx.beginPath();
+        padded.forEach((p, idx) => idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+        ctx.closePath();
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.11;
+        ctx.fill();
+        ctx.globalAlpha = 0.45;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+        ctx.globalAlpha = 1.0;
+
+        // Inline cluster group badge at centroid
+        const gInfo = groups.find((g) => g.id === cid);
+        if (gInfo) {
+          ctx.font = "bold 10px ui-monospace, monospace";
+          const tag = `${gInfo.short} (${gInfo.count})`;
+          const tw = ctx.measureText(tag).width + 8;
+          ctx.fillStyle = "rgba(8, 12, 20, 0.82)";
+          ctx.fillRect(meanX - tw / 2, meanY - 8, tw, 15);
+          ctx.fillStyle = col;
+          ctx.textAlign = "center";
+          ctx.fillText(tag, meanX, meanY + 3);
+          ctx.textAlign = "left";
+        }
+      }
+
+      // 4-week motion trails for held book positions
       for (let j = 0; j < nPts; j++) {
         if (!w0.points[j].held) continue;
-        ctx.strokeStyle = "rgba(16, 185, 129, 0.38)";
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = "rgba(16, 185, 129, 0.42)";
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
         for (let k = 0; k <= i0; k++) {
           const pk = evo.weeks[k].points[j];
-          const px = toX(pk.x), py = toY(pk.y);
+          const px = toX(pk[xKey] ?? pk.x), py = toY(pk[yKey] ?? pk.y);
           if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
         }
-        const curX = toX(w0.points[j].x + frac * (w1.points[j].x - w0.points[j].x));
-        const curY = toY(w0.points[j].y + frac * (w1.points[j].y - w0.points[j].y));
-        ctx.lineTo(curX, curY);
+        ctx.lineTo(curCoords[j].cx, curCoords[j].cy);
         ctx.stroke();
       }
 
-      // Draw all points (background universe first, then active book on top)
+      // Draw all points (unclustered & background first, active book on top)
       const hits = [];
       for (const passHeld of [false, true]) {
         for (let j = 0; j < nPts; j++) {
-          const p0 = w0.points[j], p1 = w1.points[j], pD = wDisp.points[j];
-          if (Boolean(p0.held) !== passHeld) continue;
-          const cx = toX(p0.x + frac * (p1.x - p0.x));
-          const cy = toY(p0.y + frac * (p1.y - p0.y));
-          const cid = state.evoColorMode === "rmt" ? pD.rmt_cluster : pD.ret_cluster;
-          const col = clusterColor(cid);
-
+          const item = curCoords[j];
+          if (Boolean(item.pt.held) !== passHeld) continue;
+          const col = clusterColor(item.cid);
           ctx.beginPath();
-          ctx.arc(cx, cy, passHeld ? 6.2 : 4.0, 0, Math.PI * 2);
+          ctx.arc(item.cx, item.cy, passHeld ? 6.0 : 3.8, 0, Math.PI * 2);
           ctx.fillStyle = col;
-          ctx.globalAlpha = passHeld ? 0.96 : 0.72;
+          ctx.globalAlpha = passHeld ? 0.96 : (item.cid < 0 ? 0.42 : 0.78);
           ctx.fill();
           ctx.globalAlpha = 1.0;
 
@@ -1260,23 +1399,12 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
             ctx.stroke();
             ctx.fillStyle = "#f1f5f9";
             ctx.font = "bold 10px ui-monospace, monospace";
-            ctx.fillText(pD.ticker, cx + 8, cy + 3);
+            ctx.fillText(item.pt.ticker, item.cx + 8, item.cy + 3);
           }
-          hits.push({ cx, cy, r: passHeld ? 9 : 6, pt: pD });
+          hits.push({ cx: item.cx, cy: item.cy, r: passHeld ? 9 : 6, pt: item.pt });
         }
       }
       state.evoHitTargets = hits;
-
-      // Top-left mode caption
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "11px ui-monospace, monospace";
-      ctx.fillText(
-        state.evoColorMode === "rmt"
-          ? "Color = RMT Eigenportfolio Clusters · Slate = Noise (-1) · White Ring = Your Book"
-          : "Color = Audited DBSCAN 63d Return Clusters · Slate = Noise (-1) · White Ring = Your Book",
-        12,
-        18
-      );
     }
 
     function stopEvoPlay() {
@@ -1445,7 +1573,7 @@ _UI_TEMPLATE = r"""<!DOCTYPE html>
         const tt = $("evo-tooltip");
         if (!hit) { tt.classList.add("hidden"); return; }
         const p = hit.pt;
-        tt.innerHTML = `<div class="font-bold text-slate-100">${p.ticker} ${p.held ? '<span class="text-emerald-400">(IN BOOK)</span>' : ""}</div><div class="text-slate-400">${p.sector}</div><div>DBSCAN Ret Cluster: <span class="text-sky-300">${p.ret_cluster === -1 ? "Noise" : "C" + p.ret_cluster}</span></div><div>RMT Cluster: <span class="text-purple-300">${p.rmt_cluster === -1 ? "Noise" : "R" + p.rmt_cluster}</span> · ${p.dom_rmt}</div>`;
+        tt.innerHTML = `<div class="font-bold text-slate-100">${p.ticker} ${p.held ? '<span class="text-emerald-400">(IN BOOK)</span>' : ""}</div><div class="text-slate-400">${p.sector}</div><div>Return Group: <span class="text-sky-300">${p.ret_group_label || (p.ret_cluster === -1 ? "Idiosyncratic" : "C" + p.ret_cluster)}</span></div><div>RMT Group: <span class="text-purple-300">${p.rmt_group_label || (p.rmt_cluster === -1 ? "Idiosyncratic" : "R" + p.rmt_cluster)}</span></div><div class="text-slate-400">Top RMT: ${p.dom_rmt}</div>`;
         tt.style.left = `${Math.min(rect.width - 210, mx + 12)}px`;
         tt.style.top = `${Math.max(8, my - 12)}px`;
         tt.classList.remove("hidden");

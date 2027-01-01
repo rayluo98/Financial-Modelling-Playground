@@ -130,12 +130,17 @@ def _compute_2w_exit_dates(
     as_of_date: str,
     entry_time_et: str = "09:40 ET",
     exit_time_et: str = "15:40 ET",
+    hold_calendar_days: int = 10,
 ) -> tuple[str, str, str, str]:
-    """Compute next-day entry (T+1 at 09:40 ET) and 2-week exit (T+10 at 15:40 ET, 10 RTH sessions)."""
+    """Compute next-session entry (T+1 at 09:40 ET) and exit eligible after ``hold_calendar_days`` calendar days (15:40 ET)."""
     try:
-        bdays = pd.bdate_range(start=pd.Timestamp(as_of_date), periods=11)
-        exec_dt = bdays[1].strftime("%Y-%m-%d")
-        exit_dt = bdays[10].strftime("%Y-%m-%d")
+        bdays = pd.bdate_range(start=pd.Timestamp(as_of_date), periods=3)
+        exec_ts = bdays[1]
+        raw_exit_ts = exec_ts + pd.Timedelta(days=int(hold_calendar_days))
+        # If 10 calendar days lands on a weekend, snap to the next business day
+        exit_ts = pd.bdate_range(start=raw_exit_ts, periods=1)[0]
+        exec_dt = exec_ts.strftime("%Y-%m-%d")
+        exit_dt = exit_ts.strftime("%Y-%m-%d")
         return exec_dt, exit_dt, f"{exec_dt} {entry_time_et}", f"{exit_dt} {exit_time_et}"
     except Exception:
         return as_of_date, as_of_date, f"{as_of_date} {entry_time_et}", f"{as_of_date} {exit_time_et}"
@@ -653,7 +658,7 @@ class DataLakeScreenerStore:
                             "order_action": f"SELL {sh_h:,} sh",
                             "shares_held": sh_h,
                             "entry_date": meta_h["entry_date"],
-                            "holding_days": int(np.busday_count(meta_h["entry_date"], step_d)),
+                            "holding_days": int((pd.Timestamp(step_d) - pd.Timestamp(meta_h["entry_date"])).days),
                             "entry_px": round(ent_px, 2),
                             "current_px": round(ent_px, 2),
                             "entry_cost_usd": round(ent_cost, 2),
@@ -665,11 +670,11 @@ class DataLakeScreenerStore:
                         }
                     )
 
-            # 2. Evaluate holding days & eligibility (>= min_hold trading days = 2 weeks)
+            # 2. Evaluate holding days & eligibility (>= min_hold calendar days, default 10 cal days)
             eligible_tks: list[tuple[str, float]] = []
             locked_tks: list[tuple[str, float]] = []
             for tk, meta_h in held_book.items():
-                h_days = int(np.busday_count(meta_h["entry_date"], step_d))
+                h_days = int((pd.Timestamp(step_d) - pd.Timestamp(meta_h["entry_date"])).days)
                 cur_z = float(row_by_tk[tk]["_conv_2w"])
                 meta_h["holding_days"] = h_days
                 meta_h["current_z"] = cur_z
@@ -707,10 +712,10 @@ class DataLakeScreenerStore:
                 exit_reason = ""
                 if is_weakest_in_book and (z_tk <= 0.0 or best_incoming_z > z_tk):
                     should_exit = True
-                    exit_reason = "Eligible (>=2W) & weakest signal in book"
+                    exit_reason = f"Eligible (>={min_hold} cal d) & weakest signal in book"
                 elif over_cap_signals and best_incoming_z > z_tk and len(removed_this_step) < max_add_cap:
                     should_exit = True
-                    exit_reason = f"Eligible (>=2W) & displaced ({total_signals_avail} > {max_pos} signals)"
+                    exit_reason = f"Eligible (>={min_hold} cal d) & displaced ({total_signals_avail} > {max_pos} signals)"
 
                 if should_exit:
                     meta_h = held_book.pop(tk)
@@ -854,11 +859,11 @@ class DataLakeScreenerStore:
                     order_action = f"BUY {shares_held:,} sh"
                 elif h_days < min_hold:
                     status = "HOLD_LOCKED"
-                    status_label = f"HOLD · Day {h_days}/{min_hold}"
+                    status_label = f"HOLD · {h_days}/{min_hold} cal d"
                     order_action = f"HOLD {shares_held:,} sh"
                 else:
                     status = "HOLD_ELIGIBLE"
-                    status_label = f"HOLD · {h_days}d (Strong)"
+                    status_label = f"HOLD · {h_days} cal d (Strong)"
                     order_action = f"HOLD {shares_held:,} sh"
                 entry_date_str = str(meta_h["entry_date"])
             else:
@@ -1012,7 +1017,7 @@ class DataLakeScreenerStore:
             screener_rows.append(row_d)
 
         exec_dt, exit_dt, exec_ts_et, exit_ts_et = _compute_2w_exit_dates(
-            resolved_date, entry_time_et=entry_time_et, exit_time_et=exit_time_et
+            resolved_date, entry_time_et=entry_time_et, exit_time_et=exit_time_et, hold_calendar_days=min_hold
         )
 
         today_new_deploy_usd = sum(float(p["entry_cost_usd"]) for p in positions_items if p["status"] == "NEW_ADD")
@@ -1150,7 +1155,7 @@ class DataLakeScreenerStore:
             )
 
         exec_dt, exit_dt, exec_ts_et, exit_ts_et = _compute_2w_exit_dates(
-            resolved_date, entry_time_et=entry_time_et, exit_time_et=exit_time_et
+            resolved_date, entry_time_et=entry_time_et, exit_time_et=exit_time_et, hold_calendar_days=10
         )
         return {
             "ticker": tk,
@@ -1308,7 +1313,7 @@ class DataLakeScreenerStore:
         resolved_date, snaps = self.resolve_as_of_date(model_id, as_of_date)
         all_dates = snaps["as_of_date"].astype(str).tolist()
         eval_ts = pd.Timestamp(resolved_date)
-        target_vintage_ts = eval_ts - pd.Timedelta(days=12)
+        target_vintage_ts = eval_ts - pd.Timedelta(days=int(min_hold_days))
 
         prior_snaps = [d for d in all_dates if pd.Timestamp(d) <= target_vintage_ts]
         if not prior_snaps:
@@ -1657,15 +1662,105 @@ class DataLakeScreenerStore:
             return out
 
         weeks_out: list[dict[str, Any]] = []
-        prev_pts: Optional[np.ndarray] = None
+        prev_pts_ret: Optional[np.ndarray] = None
+        prev_pts_rmt: Optional[np.ndarray] = None
         prev_ret_lbls: Optional[np.ndarray] = None
         prev_rmt_lbls: Optional[np.ndarray] = None
+        prev_ret_names: dict[int, str] = {}
+        prev_rmt_names: dict[int, str] = {}
 
+        def _axis_pole_label(coords_1d: np.ndarray, sectors: list[str], fallback: str) -> tuple[str, str]:
+            order = np.argsort(coords_1d)
+            k = max(3, min(10, len(order) // 6))
+            neg_secs = pd.Series([sectors[i] for i in order[:k]]).value_counts().head(2).index.tolist()
+            pos_secs = pd.Series([sectors[i] for i in order[-k:]]).value_counts().head(2).index.tolist()
+            neg_lbl = " / ".join(neg_secs) if neg_secs else f"{fallback} (-)"
+            pos_lbl = " / ".join(pos_secs) if pos_secs else f"{fallback} (+)"
+            return neg_lbl, pos_lbl
+
+        def _summarize_groups(
+            lbls: np.ndarray,
+            pts_2d: np.ndarray,
+            prefix: str,
+            sectors: list[str],
+            dom_rmts: Optional[list[str]] = None,
+        ) -> tuple[list[dict[str, Any]], dict[int, str]]:
+            groups: list[dict[str, Any]] = []
+            name_map: dict[int, str] = {}
+            uniq = sorted(int(c) for c in set(lbls) if int(c) != -1)
+            uniq.sort(key=lambda c: int(np.sum(lbls == c)), reverse=True)
+            for cid in uniq:
+                idxs = np.where(lbls == cid)[0]
+                top_secs = pd.Series([sectors[i] for i in idxs]).value_counts().head(2).index.tolist()
+                sec_tag = " / ".join(top_secs) if top_secs else "Mixed"
+                if dom_rmts is not None:
+                    top_f = pd.Series([dom_rmts[i].split(" ")[0] for i in idxs if dom_rmts[i] != "NONE"]).value_counts().head(1).index.tolist()
+                    f_tag = f" · {top_f[0].replace('RMT_STAT_', 'RMT#')}" if top_f else ""
+                else:
+                    f_tag = ""
+                g_label = f"{prefix}{cid}: {sec_tag}{f_tag}"
+                name_map[cid] = g_label
+                h_tks = [valid_tks[i] for i in idxs if valid_tks[i] in held_set]
+                groups.append(
+                    {
+                        "id": cid,
+                        "short": f"{prefix}{cid}",
+                        "label": g_label,
+                        "count": int(len(idxs)),
+                        "held_count": int(len(h_tks)),
+                        "held_tickers": h_tks,
+                        "cx": round(float(np.mean(pts_2d[idxs, 0])), 4),
+                        "cy": round(float(np.mean(pts_2d[idxs, 1])), 4),
+                    }
+                )
+            noise_idxs = np.where(lbls == -1)[0]
+            name_map[-1] = "Idiosyncratic (Unclustered)"
+            if len(noise_idxs) > 0:
+                h_tks_n = [valid_tks[i] for i in noise_idxs if valid_tks[i] in held_set]
+                groups.append(
+                    {
+                        "id": -1,
+                        "short": "IDIO",
+                        "label": "Unclustered / Idiosyncratic (Good Diversification)",
+                        "count": int(len(noise_idxs)),
+                        "held_count": int(len(h_tks_n)),
+                        "held_tickers": h_tks_n,
+                        "cx": 0.0,
+                        "cy": 0.0,
+                    }
+                )
+            return groups, name_map
+
+        def _compute_migrations(
+            prev_l: Optional[np.ndarray],
+            cur_l: np.ndarray,
+            prev_nm: dict[int, str],
+            cur_nm: dict[int, str],
+        ) -> list[dict[str, Any]]:
+            if prev_l is None:
+                return []
+            migs: list[dict[str, Any]] = []
+            for ii, tk in enumerate(valid_tks):
+                p_id, c_id = int(prev_l[ii]), int(cur_l[ii])
+                if p_id != c_id:
+                    migs.append(
+                        {
+                            "ticker": tk,
+                            "held": tk in held_set,
+                            "from_id": p_id,
+                            "to_id": c_id,
+                            "from_label": prev_nm.get(p_id, str(p_id)),
+                            "to_label": cur_nm.get(c_id, str(c_id)),
+                        }
+                    )
+            migs.sort(key=lambda x: (0 if x["held"] else 1, x["ticker"]))
+            return migs[:12]
+
+        sec_list = [sec_map.get(tk, "Other") for tk in valid_tks]
         n_w = len(week_dates)
         for wi, step_d in enumerate(week_dates):
             w_ts = pd.Timestamp(step_d)
             sub_ret = ret_all.loc[ret_all.index <= w_ts, valid_tks].tail(63)
-            # Fill isolated missing days with cross-sectional 0 for clean correlation matrix
             rmat = sub_ret.fillna(0.0).to_numpy(dtype=np.float64)
             sd_cols = np.std(rmat, axis=0)
             rmat = np.where(sd_cols > 1e-12, rmat, 0.0)
@@ -1709,17 +1804,34 @@ class DataLakeScreenerStore:
                 np.fill_diagonal(c_rmt, 1.0)
                 rmt_res = cluster_correlation_matrix(c_rmt, min_samples=3, optimize=True)
                 rmt_lbls = _align_cluster_ids(prev_rmt_lbls, np.asarray(rmt_res["labels"], dtype=int))
+                dist_rmt = np.asarray(rmt_res["dist_mat"], dtype=np.float64)
             else:
                 rmt_res = {"n_clusters": 0, "silhouette": None, "noise_frac": 1.0, "eps": 0.0}
                 rmt_lbls = np.full(len(valid_tks), -1, dtype=int)
+                dist_rmt = dist_ret
 
-            # 2D Classical MDS on return distance, Procrustes-aligned to previous week for smooth animation
-            pts = classical_mds_2d(dist_ret)
-            if prev_pts is not None:
-                pts = procrustes_align_2d(pts, prev_pts)
-            # Normalize to roughly [-1, 1] scale using max radius of frame 0
-            rad = float(np.max(np.linalg.norm(pts, axis=1))) if pts.size else 1.0
-            pts_norm = pts / max(rad, 1e-6)
+            # Matched 2D Classical MDS embeddings (Return space & RMT space), Procrustes-aligned week-to-week
+            pts_ret = classical_mds_2d(dist_ret)
+            if prev_pts_ret is not None:
+                pts_ret = procrustes_align_2d(pts_ret, prev_pts_ret)
+            rad_ret = float(np.max(np.linalg.norm(pts_ret, axis=1))) if pts_ret.size else 1.0
+            pts_ret_norm = pts_ret / max(rad_ret, 1e-6)
+
+            pts_rmt = classical_mds_2d(dist_rmt)
+            if prev_pts_rmt is not None:
+                pts_rmt = procrustes_align_2d(pts_rmt, prev_pts_rmt)
+            rad_rmt = float(np.max(np.linalg.norm(pts_rmt, axis=1))) if pts_rmt.size else 1.0
+            pts_rmt_norm = pts_rmt / max(rad_rmt, 1e-6)
+
+            ret_x_neg, ret_x_pos = _axis_pole_label(pts_ret_norm[:, 0], sec_list, "Return Dim 1")
+            ret_y_neg, ret_y_pos = _axis_pole_label(pts_ret_norm[:, 1], sec_list, "Return Dim 2")
+            rmt_x_neg, rmt_x_pos = _axis_pole_label(pts_rmt_norm[:, 0], sec_list, "RMT Dim 1")
+            rmt_y_neg, rmt_y_pos = _axis_pole_label(pts_rmt_norm[:, 1], sec_list, "RMT Dim 2")
+
+            ret_groups, ret_name_map = _summarize_groups(ret_lbls, pts_ret_norm, "C", sec_list, None)
+            rmt_groups, rmt_name_map = _summarize_groups(rmt_lbls, pts_rmt_norm, "R", sec_list, dom_rmt_list)
+            ret_migs = _compute_migrations(prev_ret_lbls, ret_lbls, prev_ret_names, ret_name_map)
+            rmt_migs = _compute_migrations(prev_rmt_lbls, rmt_lbls, prev_rmt_names, rmt_name_map)
 
             ari_cross = float(sk_metrics.adjusted_rand_score(rmt_lbls, ret_lbls))
             nmi_cross = float(sk_metrics.normalized_mutual_info_score(rmt_lbls, ret_lbls))
@@ -1732,12 +1844,18 @@ class DataLakeScreenerStore:
                 points_rows.append(
                     {
                         "ticker": tk,
-                        "sector": sec_map.get(tk, "Other"),
+                        "sector": sec_list[ii],
                         "held": tk in held_set,
-                        "x": round(float(pts_norm[ii, 0]), 4),
-                        "y": round(float(pts_norm[ii, 1]), 4),
+                        "x": round(float(pts_ret_norm[ii, 0]), 4),
+                        "y": round(float(pts_ret_norm[ii, 1]), 4),
+                        "x_ret": round(float(pts_ret_norm[ii, 0]), 4),
+                        "y_ret": round(float(pts_ret_norm[ii, 1]), 4),
+                        "x_rmt": round(float(pts_rmt_norm[ii, 0]), 4),
+                        "y_rmt": round(float(pts_rmt_norm[ii, 1]), 4),
                         "ret_cluster": int(ret_lbls[ii]),
                         "rmt_cluster": int(rmt_lbls[ii]),
+                        "ret_group_label": ret_name_map.get(int(ret_lbls[ii]), "Idiosyncratic"),
+                        "rmt_group_label": rmt_name_map.get(int(rmt_lbls[ii]), "Idiosyncratic"),
                         "dom_rmt": dom_rmt_list[ii],
                     }
                 )
@@ -1746,6 +1864,28 @@ class DataLakeScreenerStore:
                 {
                     "date": step_d,
                     "label": w_label,
+                    "axes": {
+                        "ret": {
+                            "x_title": "63d Return Correlation Axis 1 (Primary Co-Movement)",
+                            "y_title": "63d Return Correlation Axis 2 (Secondary Spread)",
+                            "x_neg": ret_x_neg,
+                            "x_pos": ret_x_pos,
+                            "y_neg": ret_y_neg,
+                            "y_pos": ret_y_pos,
+                        },
+                        "rmt": {
+                            "x_title": "RMT Residual Factor Axis 1 (Top Latent Theme)",
+                            "y_title": "RMT Residual Factor Axis 2 (2nd Latent Theme)",
+                            "x_neg": rmt_x_neg,
+                            "x_pos": rmt_x_pos,
+                            "y_neg": rmt_y_neg,
+                            "y_pos": rmt_y_pos,
+                        },
+                    },
+                    "ret_groups": ret_groups,
+                    "rmt_groups": rmt_groups,
+                    "ret_migrations": ret_migs,
+                    "rmt_migrations": rmt_migs,
                     "metrics": {
                         "ari_rmt_vs_ret": round(ari_cross, 3),
                         "nmi_rmt_vs_ret": round(nmi_cross, 3),
@@ -1761,9 +1901,12 @@ class DataLakeScreenerStore:
                     "points": points_rows,
                 }
             )
-            prev_pts = pts
+            prev_pts_ret = pts_ret
+            prev_pts_rmt = pts_rmt
             prev_ret_lbls = ret_lbls
             prev_rmt_lbls = rmt_lbls
+            prev_ret_names = ret_name_map
+            prev_rmt_names = rmt_name_map
 
         result = {
             "available": True,
