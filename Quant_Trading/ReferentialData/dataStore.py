@@ -108,6 +108,13 @@ class MarketDataStore(Protocol):
         adjusted: Optional[bool] = None,
     ) -> pd.DataFrame: ...
 
+    def read_l1_quotes(
+        self,
+        tickers: Optional[list[str]] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> pd.DataFrame: ...
+
     def read_etf_constituents(
         self,
         composite_ticker: Optional[str | list[str]] = None,
@@ -154,6 +161,16 @@ class MarketDataStore(Protocol):
     def read_security_master(
         self,
         tickers: Optional[list[str]] = None,
+    ) -> pd.DataFrame: ...
+
+    def read_derived_factor_table(
+        self,
+        model_id: str,
+        table: str,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        tickers: Optional[list[str]] = None,
+        factor_names: Optional[list[str]] = None,
     ) -> pd.DataFrame: ...
 
     def export_replay_feather(

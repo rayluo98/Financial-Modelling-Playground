@@ -150,6 +150,29 @@ def create_app(
         logger.info("user=%s dataset=market_bars timespan=%s rows=%d", user, timespan, len(df))
         return _serialize_df(df, format)
 
+    @app.get("/v1/l1-quotes")
+    def get_l1_quotes(
+        tickers: Optional[str] = Query(default=None, description="Comma-separated ticker list"),
+        start: Optional[str] = Query(default=None, description="Inclusive UTC start timestamp/date"),
+        end: Optional[str] = Query(default=None, description="Inclusive UTC end timestamp/date"),
+        sort_for_replay: bool = Query(default=False, description="Sort strictly by (ts, ticker)"),
+        format: str = Query(default="arrow", description="Output format: arrow or parquet"),
+        policy: dict[str, Any] = Depends(authenticate),
+    ) -> Response:
+        user = authorize_dataset(policy, "l1_quotes")
+        with DataLake(resolved_root) as lake:
+            df = lake.read_l1_quotes(
+                tickers=_split_csv_param(tickers),
+                start=start,
+                end=end,
+            )
+        if sort_for_replay and not df.empty:
+            sort_cols = [c for c in ("ts", "ticker") if c in df.columns]
+            if sort_cols:
+                df = df.sort_values(sort_cols).reset_index(drop=True)
+        logger.info("user=%s dataset=l1_quotes rows=%d", user, len(df))
+        return _serialize_df(df, format)
+
     @app.get("/v1/etf-constituents")
     def get_etf_constituents(
         composite_ticker: Optional[str] = Query(default=None, description="Single ETF ticker symbol"),
@@ -241,6 +264,33 @@ def create_app(
         with DataLake(resolved_root) as lake:
             df = lake.read_security_master(tickers=_split_csv_param(tickers))
         logger.info("user=%s dataset=security_master rows=%d", user, len(df))
+        return _serialize_df(df, format)
+
+    @app.get("/v1/derived/factors/{model_id}/{table}")
+    def get_derived_factor_table(
+        model_id: str,
+        table: str,
+        start: Optional[str] = Query(default=None, description="Inclusive start date (YYYY-MM-DD)"),
+        end: Optional[str] = Query(default=None, description="Inclusive end date (YYYY-MM-DD)"),
+        tickers: Optional[str] = Query(default=None, description="Comma-separated ticker filter"),
+        factor_names: Optional[str] = Query(default=None, description="Comma-separated factor filter"),
+        format: str = Query(default="arrow", description="Output format: arrow or parquet"),
+        policy: dict[str, Any] = Depends(authenticate),
+    ) -> Response:
+        user = authorize_dataset(policy, "derived_factors")
+        try:
+            with DataLake(resolved_root) as lake:
+                df = lake.read_derived_factor_table(
+                    model_id=model_id,
+                    table=table,
+                    start=start,
+                    end=end,
+                    tickers=_split_csv_param(tickers),
+                    factor_names=_split_csv_param(factor_names),
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("user=%s dataset=derived_factors model=%s table=%s rows=%d", user, model_id, table, len(df))
         return _serialize_df(df, format)
 
     return app

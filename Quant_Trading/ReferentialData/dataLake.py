@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -39,12 +40,99 @@ DEFAULT_ROW_GROUP_SIZE = 250_000
 
 DATASETS = (
     "market_bars",
+    "l1_quotes",
     "etf_constituents",
     "etf_nav_flows",
     "shares_outstanding",
+    "fundamentals_pit",
     "econ_calendar",
     "security_master",
 )
+
+FUNDAMENTALS_PIT_COLUMNS = (
+    "ticker",
+    "cik",
+    "filed_date",
+    "period_end",
+    "form",
+    "fp",
+    "revenue_qtr",
+    "gross_profit_qtr",
+    "operating_income_qtr",
+    "net_income_qtr",
+    "revenue_ann",
+    "gross_profit_ann",
+    "operating_income_ann",
+    "net_income_ann",
+    "ocf_ann",
+    "capex_ann",
+    "total_assets",
+    "total_equity",
+    "total_debt",
+    "cash_and_sti",
+    "shares_diluted",
+)
+
+L1_QUOTE_COLUMNS = (
+    "ticker",
+    "ts",
+    "quote_ts",
+    "bid",
+    "ask",
+    "bid_size",
+    "ask_size",
+    "last",
+    "last_size",
+    "volume",
+    "source",
+)
+
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+
+DERIVED_FACTOR_TABLES: dict[str, dict[str, Any]] = {
+    "snapshots": {
+        "date_col": "as_of_date",
+        "dedup_keys": ["as_of_date"],
+        "sort_cols": ["as_of_date"],
+    },
+    "eigen_spectrum": {
+        "date_col": "as_of_date",
+        "dedup_keys": ["as_of_date", "rank"],
+        "sort_cols": ["as_of_date", "rank"],
+    },
+    "factor_stability": {
+        "date_col": "as_of_date",
+        "dedup_keys": ["as_of_date", "factor_name"],
+        "sort_cols": ["as_of_date", "factor_name"],
+    },
+    "factor_loadings": {
+        "date_col": "as_of_date",
+        "dedup_keys": ["as_of_date", "ticker", "factor_name"],
+        "sort_cols": ["as_of_date", "ticker", "factor_name"],
+    },
+    "asset_diagnostics": {
+        "date_col": "as_of_date",
+        "dedup_keys": ["as_of_date", "ticker"],
+        "sort_cols": ["as_of_date", "ticker"],
+    },
+    "oos_performance": {
+        "date_col": "trade_date",
+        "dedup_keys": ["trade_date"],
+        "sort_cols": ["trade_date"],
+    },
+}
+
+
+def _validate_derived_factor_target(model_id: str, table: str) -> tuple[str, str, dict[str, Any]]:
+    mid = str(model_id).strip()
+    if not _SAFE_MODEL_ID_RE.match(mid):
+        raise ValueError(f"Invalid model_id {model_id!r}; use alphanumeric, '_', '-', or '.'.")
+    tbl = str(table).strip().lower()
+    if tbl not in DERIVED_FACTOR_TABLES:
+        raise ValueError(
+            f"Unsupported derived factor table {table!r}. Expected one of {sorted(DERIVED_FACTOR_TABLES)}."
+        )
+    return mid, tbl, DERIVED_FACTOR_TABLES[tbl]
 
 
 def resolve_lake_root(root_dir: Optional[str | Path] = None) -> Path:
@@ -161,6 +249,60 @@ def _normalize_bar_types(df: pd.DataFrame) -> pd.DataFrame:
     if "otc" in work.columns:
         work["otc"] = _normalize_nullable_bool(work["otc"])
     return work
+
+
+def _to_utc_timestamp_series(series: pd.Series) -> pd.Series:
+    """Convert ISO strings, datetime objects, or epoch millisecond numbers to UTC timestamps."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_datetime(series, unit="ms", utc=True, errors="coerce")
+    return pd.to_datetime(series, utc=True, errors="coerce")
+
+
+def _normalize_l1_quotes(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize L1 bid/ask quote DataFrames into canonical ``L1_QUOTE_COLUMNS`` and Arrow-safe dtypes."""
+    work = df.copy()
+    alias_map = {
+        "symbol": "ticker",
+        "timestamp": "ts",
+        "quoteTime": "quote_ts",
+        "bidPrice": "bid",
+        "askPrice": "ask",
+        "bidSize": "bid_size",
+        "askSize": "ask_size",
+        "lastPrice": "last",
+        "lastSize": "last_size",
+        "totalVolume": "volume",
+    }
+    for src_col, dst_col in alias_map.items():
+        if dst_col not in work.columns and src_col in work.columns:
+            work[dst_col] = work[src_col]
+
+    if "ticker" not in work.columns:
+        raise ValueError("write_l1_quotes requires a 'ticker' (or 'symbol') column.")
+    if "ts" not in work.columns:
+        raise ValueError("write_l1_quotes requires a 'ts' (or 'timestamp') column.")
+
+    work["ticker"] = work["ticker"].astype(str).str.strip().str.upper()
+    work["ts"] = _to_utc_timestamp_series(work["ts"])
+    if "quote_ts" in work.columns:
+        work["quote_ts"] = _to_utc_timestamp_series(work["quote_ts"])
+    else:
+        work["quote_ts"] = pd.Series(pd.NaT, index=work.index, dtype="datetime64[ns, UTC]")
+
+    for num_col in ("bid", "ask", "bid_size", "ask_size", "last", "last_size", "volume"):
+        if num_col in work.columns:
+            work[num_col] = pd.to_numeric(work[num_col], errors="coerce").astype("float64")
+        else:
+            work[num_col] = pd.Series(float("nan"), index=work.index, dtype="float64")
+
+    if "source" in work.columns:
+        src = work["source"].astype("string").str.strip()
+        work["source"] = src.fillna("schwab").astype(str)
+    else:
+        work["source"] = "schwab"
+
+    work = work.dropna(subset=["ts"]).reset_index(drop=True)
+    return work[list(L1_QUOTE_COLUMNS)]
 
 
 def _ensure_constituent_key(df: pd.DataFrame) -> pd.DataFrame:
@@ -435,6 +577,120 @@ class DataLake:
                     len(shards),
                     target_path,
                 )
+        finally:
+            con.close()
+        return written
+
+    def write_l1_quotes(self, df: pd.DataFrame) -> list[Path]:
+        """Write L1 bid/ask quotes to ``l1_quotes/year={YYYY}/month={MM}/part.parquet``."""
+        if df.empty:
+            return []
+        work = _normalize_l1_quotes(df)
+        if work.empty:
+            return []
+
+        work["_year"] = work["ts"].dt.year
+        work["_month"] = work["ts"].dt.month
+
+        written: list[Path] = []
+        for (year, month), chunk in work.groupby(["_year", "_month"], sort=True):
+            part_path = (
+                self.root
+                / "l1_quotes"
+                / f"year={int(year)}"
+                / f"month={int(month):02d}"
+                / "part.parquet"
+            )
+            payload = chunk.drop(columns=["_year", "_month"])
+            written.append(
+                self._write_partition(
+                    part_path,
+                    payload,
+                    ["ticker", "ts"],
+                    ["ticker", "ts"],
+                    pre_dedup_fn=_normalize_l1_quotes,
+                )
+            )
+        return written
+
+    def compact_l1_quote_shards(
+        self,
+        stage_root: str | Path,
+        temp_dir: Optional[str | Path] = None,
+    ) -> int:
+        """Compact staged monthly ``shard_*.parquet`` L1 quote files into ZSTD lake partitions."""
+        stage_path = Path(stage_root)
+        if not stage_path.is_dir():
+            return 0
+
+        shard_dirs: dict[Path, list[Path]] = {}
+        for shard in sorted(stage_path.rglob("shard_*.parquet")):
+            rel_dir = shard.parent.relative_to(stage_path)
+            shard_dirs.setdefault(rel_dir, []).append(shard)
+
+        if not shard_dirs:
+            return 0
+
+        proj_sql = (
+            "CAST(ticker AS VARCHAR) AS ticker, "
+            "CAST(ts AS TIMESTAMPTZ) AS ts, "
+            "CAST(quote_ts AS TIMESTAMPTZ) AS quote_ts, "
+            "CAST(bid AS DOUBLE) AS bid, "
+            "CAST(ask AS DOUBLE) AS ask, "
+            "CAST(bid_size AS DOUBLE) AS bid_size, "
+            "CAST(ask_size AS DOUBLE) AS ask_size, "
+            "CAST(last AS DOUBLE) AS last, "
+            "CAST(last_size AS DOUBLE) AS last_size, "
+            "CAST(volume AS DOUBLE) AS volume, "
+            "CAST(source AS VARCHAR) AS source"
+        )
+        final_cols = ", ".join(L1_QUOTE_COLUMNS)
+        base_dir = self.root / "l1_quotes"
+        con = duckdb.connect(database=":memory:")
+        written = 0
+        try:
+            if temp_dir is not None:
+                td = Path(temp_dir)
+                td.mkdir(parents=True, exist_ok=True)
+                td_sql = td.resolve().as_posix().replace("'", "''")
+                con.execute(f"SET temp_directory = '{td_sql}'")
+
+            for rel_dir in sorted(shard_dirs):
+                shards = sorted(shard_dirs[rel_dir])
+                target_path = base_dir / rel_dir / "part.parquet"
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = target_path.with_suffix(".parquet.tmp")
+
+                select_parts: list[str] = []
+                if target_path.is_file():
+                    existing_sql = self._sql_file_list([target_path])
+                    select_parts.append(
+                        f"SELECT {proj_sql}, 0 AS _prio, '' AS _fname "
+                        f"FROM read_parquet({existing_sql}, union_by_name=true)"
+                    )
+
+                shard_sql = self._sql_file_list(shards)
+                select_parts.append(
+                    f"SELECT {proj_sql}, 1 AS _prio, filename AS _fname "
+                    f"FROM read_parquet({shard_sql}, union_by_name=true, filename=true)"
+                )
+
+                union_sql = " UNION ALL BY NAME ".join(select_parts)
+                tmp_sql = tmp_path.resolve().as_posix().replace("'", "''")
+                con.execute(
+                    f"COPY ("
+                    f"  WITH combined AS ({union_sql}) "
+                    f"  SELECT {final_cols} "
+                    f"  FROM combined "
+                    f"  QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker, ts ORDER BY _prio DESC, _fname DESC) = 1 "
+                    f"  ORDER BY ticker, ts"
+                    f") TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {self.row_group_size})"
+                )
+                os.replace(tmp_path, target_path)
+                for shard in shards:
+                    shard.unlink(missing_ok=True)
+                written += 1
+                logger.info("Compacted %d L1 quote shard(s) -> %s", len(shards), target_path)
         finally:
             con.close()
         return written
@@ -714,6 +970,60 @@ class DataLake:
         part_path = self.root / "security_master" / "part.parquet"
         return self._write_partition(part_path, work, ["ticker"], ["ticker"])
 
+    def write_fundamentals_pit(self, df: pd.DataFrame) -> list[Path]:
+        """Write point-in-time as-reported SEC EDGAR filings to ``fundamentals_pit/year={filed_YYYY}/part.parquet``.
+
+        Keyed strictly on ``(ticker, filed_date, period_end)`` so later restatements
+        carry their own ``filed_date`` and never overwrite historical as-reported rows.
+        """
+        if df.empty:
+            return []
+        required = ("ticker", "filed_date", "period_end")
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(f"write_fundamentals_pit missing required column(s): {missing}")
+
+        work = df.copy()
+        work["ticker"] = work["ticker"].astype(str).str.strip().str.upper()
+        filed_dt = pd.to_datetime(work["filed_date"], errors="coerce")
+        period_dt = pd.to_datetime(work["period_end"], errors="coerce")
+        valid = filed_dt.notna() & period_dt.notna()
+        work = work.loc[valid].copy()
+        if work.empty:
+            return []
+
+        work["filed_date"] = filed_dt.loc[valid].dt.strftime("%Y-%m-%d")
+        work["period_end"] = period_dt.loc[valid].dt.strftime("%Y-%m-%d")
+        for str_col in ("cik", "form", "fp"):
+            if str_col in work.columns:
+                work[str_col] = work[str_col].fillna("").astype(str).str.strip()
+            else:
+                work[str_col] = ""
+
+        num_cols = [c for c in FUNDAMENTALS_PIT_COLUMNS if c not in ("ticker", "cik", "filed_date", "period_end", "form", "fp")]
+        for nc in num_cols:
+            if nc in work.columns:
+                work[nc] = pd.to_numeric(work[nc], errors="coerce").astype("float64")
+            else:
+                work[nc] = float("nan")
+
+        work = work[list(FUNDAMENTALS_PIT_COLUMNS)].copy()
+        work["_year"] = pd.to_datetime(work["filed_date"]).dt.year
+
+        written: list[Path] = []
+        for year, chunk in work.groupby("_year", sort=True):
+            part_path = self.root / "fundamentals_pit" / f"year={int(year)}" / "part.parquet"
+            payload = chunk.drop(columns=["_year"])
+            written.append(
+                self._write_partition(
+                    part_path,
+                    payload,
+                    ["ticker", "filed_date", "period_end"],
+                    ["ticker", "filed_date", "period_end"],
+                )
+            )
+        return written
+
     # ------------------------------------------------------------------
     # C++ Arrow IPC / Feather v2 local replay exporter
     # ------------------------------------------------------------------
@@ -829,6 +1139,40 @@ class DataLake:
             placeholders = ", ".join(["?"] * len(upper_tickers))
             clauses.append(f"ticker IN ({placeholders})")
             params.extend(upper_tickers)
+        if start is not None:
+            clauses.append("ts >= CAST(? AS TIMESTAMPTZ)")
+            params.append(start)
+        if end is not None:
+            clauses.append("ts <= CAST(? AS TIMESTAMPTZ)")
+            params.append(end)
+
+        file_list = self._sql_file_list(files)
+        where_sql = " AND ".join(clauses)
+        sql = (
+            f"SELECT * FROM read_parquet({file_list}, hive_partitioning=true, union_by_name=true) "
+            f"WHERE {where_sql} ORDER BY ticker, ts"
+        )
+        return self.connection.execute(sql, params).df()
+
+    def read_l1_quotes(
+        self,
+        tickers: Optional[list[str]] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Query L1 bid/ask quotes filtered by tickers and UTC timestamp range."""
+        files = _collect_pruned_parquet_files(self.root / "l1_quotes", start=start, end=end)
+        if not files:
+            return pd.DataFrame()
+
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if tickers:
+            upper_tickers = [t.strip().upper() for t in tickers if t and str(t).strip()]
+            if upper_tickers:
+                placeholders = ", ".join(["?"] * len(upper_tickers))
+                clauses.append(f"ticker IN ({placeholders})")
+                params.extend(upper_tickers)
         if start is not None:
             clauses.append("ts >= CAST(? AS TIMESTAMPTZ)")
             params.append(start)
@@ -1055,10 +1399,265 @@ class DataLake:
             return self.connection.execute(sql, upper_tickers).df()
         return self.connection.execute("SELECT * FROM security_master ORDER BY ticker").df()
 
+    def read_fundamentals_pit(
+        self,
+        tickers: Optional[list[str]] = None,
+        filed_start: Optional[str] = None,
+        filed_end: Optional[str] = None,
+        as_of_date: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Query point-in-time SEC EDGAR fundamentals filtered by ``filed_date``.
+
+        When ``as_of_date`` is supplied, enforces strict ``filed_date < as_of_date``
+        (at least T+1 post-filing knowledge lag so after-hours EDGAR acceptances
+        never leak into same-day closes).
+        """
+        upper_bound = filed_end
+        if as_of_date is not None:
+            upper_bound = min(filed_end, as_of_date) if filed_end is not None else as_of_date
+
+        files = _collect_pruned_parquet_files(
+            self.root / "fundamentals_pit", start=filed_start, end=upper_bound
+        )
+        if not files:
+            return pd.DataFrame(columns=list(FUNDAMENTALS_PIT_COLUMNS))
+
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if tickers:
+            up = [t.strip().upper() for t in tickers if t and str(t).strip()]
+            if up:
+                placeholders = ", ".join(["?"] * len(up))
+                clauses.append(f"ticker IN ({placeholders})")
+                params.extend(up)
+        if filed_start is not None:
+            clauses.append("filed_date >= ?")
+            params.append(pd.Timestamp(filed_start).strftime("%Y-%m-%d"))
+        if filed_end is not None:
+            clauses.append("filed_date <= ?")
+            params.append(pd.Timestamp(filed_end).strftime("%Y-%m-%d"))
+        if as_of_date is not None:
+            clauses.append("filed_date < ?")
+            params.append(pd.Timestamp(as_of_date).strftime("%Y-%m-%d"))
+
+        file_list = self._sql_file_list(files)
+        where_sql = " AND ".join(clauses)
+        sql = (
+            f"SELECT * FROM read_parquet({file_list}, union_by_name=true) "
+            f"WHERE {where_sql} ORDER BY ticker, filed_date, period_end"
+        )
+        return self.connection.execute(sql, params).df()
+
+    # ------------------------------------------------------------------
+    # Derived tier (adjacent to referential data: datalake/derived/...)
+    # ------------------------------------------------------------------
+    @property
+    def derived_root(self) -> Path:
+        return self.root / "derived"
+
+    def list_derived_factor_models(self) -> list[str]:
+        """Return sorted ``model_id`` names stored under ``datalake/derived/factor_models/``."""
+        fm_dir = self.derived_root / "factor_models"
+        if not fm_dir.is_dir():
+            return []
+        models: list[str] = []
+        for entry in sorted(fm_dir.iterdir()):
+            if entry.is_dir() and entry.name.startswith("model_id="):
+                models.append(entry.name.split("=", 1)[1])
+        return models
+
+    def write_derived_factor_table(
+        self,
+        model_id: str,
+        table: str,
+        df: pd.DataFrame,
+    ) -> list[Path]:
+        """Atomically write a derived factor table under ``derived/factor_models/model_id={id}/{table}/year={YYYY}/part.parquet``."""
+        if df.empty:
+            return []
+        mid, tbl, spec = _validate_derived_factor_target(model_id, table)
+        date_col = spec["date_col"]
+        if date_col not in df.columns:
+            raise ValueError(f"write_derived_factor_table({tbl!r}) requires column {date_col!r}.")
+
+        work = df.copy()
+        work["model_id"] = mid
+        dt_series = pd.to_datetime(work[date_col])
+        work[date_col] = dt_series.dt.strftime("%Y-%m-%d")
+        if "ticker" in work.columns:
+            work["ticker"] = work["ticker"].astype(str).str.strip().str.upper()
+        work["_year"] = dt_series.dt.year
+
+        base_dir = self.derived_root / "factor_models" / f"model_id={mid}" / tbl
+        written: list[Path] = []
+        for year, chunk in work.groupby("_year", sort=True):
+            part_path = base_dir / f"year={int(year)}" / "part.parquet"
+            payload = chunk.drop(columns=["_year"])
+            written.append(
+                self._write_partition(
+                    part_path,
+                    payload,
+                    dedup_keys=["model_id", *spec["dedup_keys"]],
+                    sort_cols=spec["sort_cols"],
+                )
+            )
+        return written
+
+    def read_derived_factor_table(
+        self,
+        model_id: str,
+        table: str,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        tickers: Optional[list[str]] = None,
+        factor_names: Optional[list[str]] = None,
+    ) -> pd.DataFrame:
+        """Query a derived factor table with year-partition pruning via DuckDB."""
+        mid, tbl, spec = _validate_derived_factor_target(model_id, table)
+        date_col = spec["date_col"]
+        base_dir = self.derived_root / "factor_models" / f"model_id={mid}" / tbl
+        files = _collect_pruned_parquet_files(base_dir, start=start, end=end)
+        if not files:
+            return pd.DataFrame()
+
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if start is not None:
+            clauses.append(f"{date_col} >= ?")
+            params.append(pd.Timestamp(start).strftime("%Y-%m-%d"))
+        if end is not None:
+            clauses.append(f"{date_col} <= ?")
+            params.append(pd.Timestamp(end).strftime("%Y-%m-%d"))
+        if tickers and tbl in ("factor_loadings", "asset_diagnostics"):
+            up = [t.strip().upper() for t in tickers if t and str(t).strip()]
+            if up:
+                placeholders = ", ".join(["?"] * len(up))
+                clauses.append(f"ticker IN ({placeholders})")
+                params.extend(up)
+        if factor_names and tbl in ("factor_stability", "factor_loadings"):
+            fn = [f.strip() for f in factor_names if f and str(f).strip()]
+            if fn:
+                placeholders = ", ".join(["?"] * len(fn))
+                clauses.append(f"factor_name IN ({placeholders})")
+                params.extend(fn)
+
+        file_list = self._sql_file_list(files)
+        where_sql = " AND ".join(clauses)
+        order_sql = ", ".join(spec["sort_cols"])
+        sql = (
+            f"SELECT * FROM read_parquet({file_list}, union_by_name=true) "
+            f"WHERE {where_sql} ORDER BY {order_sql}"
+        )
+        return self.connection.execute(sql, params).df()
+
+    def materialize_daily_bars_from_hourly(
+        self,
+        adjusted: bool = True,
+        start_year: Optional[int] = None,
+        end_year: Optional[int] = None,
+        rth_only: bool = True,
+        overwrite_years: bool = False,
+    ) -> list[Path]:
+        """Derive ``timespan=day`` OHLCV+VWAP partitions from ``timespan=hour`` bars in DuckDB.
+
+        Aggregates regular trading hours (``09:00..15:59 America/New_York`` when
+        ``rth_only=True``) so ``open`` reflects the RTH morning auction/first-hour open,
+        ``close`` reflects the 16:00 ET regular close, and ``vwap`` reflects true
+        volume-weighted intraday RTH execution price (zero API requests required).
+        """
+        adj_tag = "true" if adjusted else "false"
+        hr_base = self.root / "market_bars" / "timespan=hour" / f"adjusted={adj_tag}"
+        day_base = self.root / "market_bars" / "timespan=day" / f"adjusted={adj_tag}"
+        if not hr_base.is_dir():
+            return []
+
+        written: list[Path] = []
+        con = duckdb.connect(database=":memory:")
+        try:
+            con.execute("SET TimeZone = 'America/New_York'")
+            for yr_dir in sorted(hr_base.iterdir()):
+                if not (yr_dir.is_dir() and yr_dir.name.startswith("year=")):
+                    continue
+                try:
+                    yr = int(yr_dir.name.split("=", 1)[1])
+                except ValueError:
+                    continue
+                if start_year is not None and yr < start_year:
+                    continue
+                if end_year is not None and yr > end_year:
+                    continue
+
+                src_part = yr_dir / "part.parquet"
+                if not src_part.is_file():
+                    continue
+                dst_part = day_base / f"year={yr}" / "part.parquet"
+                if dst_part.is_file() and not overwrite_years:
+                    continue
+
+                dst_part.parent.mkdir(parents=True, exist_ok=True)
+                tmp_part = dst_part.with_suffix(".parquet.tmp")
+                src_sql = src_part.resolve().as_posix().replace("'", "''")
+                tmp_sql = tmp_part.resolve().as_posix().replace("'", "''")
+                rth_clause = (
+                    "AND EXTRACT(HOUR FROM timezone('America/New_York', ts)) BETWEEN 9 AND 15"
+                    if rth_only
+                    else ""
+                )
+                con.execute(
+                    f"""
+                    COPY (
+                        WITH local_hr AS (
+                            SELECT
+                                CAST(ticker AS VARCHAR) AS ticker,
+                                CAST(ts AS TIMESTAMPTZ) AS ts,
+                                CAST(timezone('America/New_York', ts) AS DATE) AS ny_date,
+                                CAST(open AS DOUBLE) AS open,
+                                CAST(high AS DOUBLE) AS high,
+                                CAST(low AS DOUBLE) AS low,
+                                CAST(close AS DOUBLE) AS close,
+                                CAST(volume AS DOUBLE) AS volume,
+                                CAST(vwap AS DOUBLE) AS vwap,
+                                CAST(transactions AS DOUBLE) AS transactions,
+                                CAST(otc AS BOOLEAN) AS otc
+                            FROM read_parquet('{src_sql}', union_by_name=true)
+                            WHERE ts IS NOT NULL AND close IS NOT NULL {rth_clause}
+                        )
+                        SELECT
+                            ticker,
+                            CAST(ny_date AS TIMESTAMPTZ) AS ts,
+                            ARG_MIN(open, ts) AS open,
+                            MAX(high) AS high,
+                            MIN(low) AS low,
+                            ARG_MAX(close, ts) AS close,
+                            SUM(COALESCE(volume, 0.0)) AS volume,
+                            COALESCE(
+                                SUM(COALESCE(vwap, close) * COALESCE(volume, 0.0))
+                                / NULLIF(SUM(COALESCE(volume, 0.0)), 0.0),
+                                ARG_MAX(close, ts)
+                            ) AS vwap,
+                            SUM(COALESCE(transactions, 0.0)) AS transactions,
+                            BOOL_OR(COALESCE(otc, FALSE)) AS otc
+                        FROM local_hr
+                        WHERE EXTRACT(YEAR FROM ny_date) = {yr}
+                        GROUP BY ticker, ny_date
+                        ORDER BY ticker, ts
+                    ) TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {self.row_group_size})
+                    """
+                )
+                os.replace(tmp_part, dst_part)
+                written.append(dst_part)
+                logger.info("Materialized adjusted=%s daily bars -> %s", adj_tag, dst_part)
+        finally:
+            con.close()
+        return written
+
 
 __all__ = [
     "DATASETS",
     "DEFAULT_ROW_GROUP_SIZE",
+    "DERIVED_FACTOR_TABLES",
+    "FUNDAMENTALS_PIT_COLUMNS",
+    "L1_QUOTE_COLUMNS",
     "DataLake",
     "resolve_lake_root",
 ]

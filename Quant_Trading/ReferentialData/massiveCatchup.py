@@ -62,6 +62,7 @@ PRIORITY_ETFS = (
 
 PHASE_SPECS: dict[str, dict[str, Any]] = {
     "day_raw": {"timespan": "day", "adjusted": False, "flush_every": 10},
+    "day_adj": {"timespan": "day", "adjusted": True, "flush_every": 10},
     "hour_raw": {"timespan": "hour", "adjusted": False, "flush_every": 10},
     "hour_adj": {"timespan": "hour", "adjusted": True, "flush_every": 10},
     "minute_raw": {"timespan": "minute", "adjusted": False, "flush_every": 20},
@@ -226,9 +227,15 @@ def discover_phase_tickers(lake: DataLake, phase: str) -> list[str]:
     spec = PHASE_SPECS[phase]
     adj_tag = "true" if spec["adjusted"] else "false"
     base_dir = lake.root / "market_bars" / f"timespan={spec['timespan']}" / f"adjusted={adj_tag}"
-    if not base_dir.is_dir():
-        return []
-    files = sorted(base_dir.rglob("*.parquet"))
+    files = sorted(base_dir.rglob("*.parquet")) if base_dir.is_dir() else []
+    if not files and phase == "day_adj":
+        # Bootstrap day_adj universe from hour_adj or day_raw when initializing
+        for fb_ts, fb_adj in (("hour", "true"), ("day", "false")):
+            fb_dir = lake.root / "market_bars" / f"timespan={fb_ts}" / f"adjusted={fb_adj}"
+            if fb_dir.is_dir():
+                files = sorted(fb_dir.rglob("*.parquet"))
+                if files:
+                    break
     if not files:
         return []
 

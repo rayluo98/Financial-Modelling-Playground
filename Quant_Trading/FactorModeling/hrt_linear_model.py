@@ -50,6 +50,24 @@ class ExPostAttributionResult:
     idio_timing_pnl: float
 
 
+@dataclass(frozen=True)
+class ActiveExtensionStepResult:
+    """Woodbury KKT Active-Extension Decomposition ``w_total = w_core + w_overlay`` (Lean Theorem 7a).
+
+    Guarantees ``w_core^T Sigma_r w_overlay = 0`` and ``Var(w_total) = Var(w_core) + Var(w_overlay)``
+    while keeping unconstrained factors (such as Stage-2 ``RMT_STAT``) inside ``Sigma_r`` as a
+    soft quadratic risk penalty rather than hard-zeroing unmodeled fundamental alpha.
+    """
+
+    w_total: np.ndarray
+    w_core: np.ndarray
+    w_overlay: np.ndarray
+    core_overlay_covariance: float
+    var_total: float
+    var_core: float
+    var_overlay: float
+
+
 class LinearFactorRiskModel:
     """Low-rank + diagonal equities return covariance and Woodbury precision engine.
 
@@ -414,6 +432,156 @@ class LinearFactorRiskModel:
         lagrange = sla.solve(0.5 * (schur + schur.T) + 1e-14 * np.eye(schur.shape[0]), c_mat.T @ w_unc, assume_a="pos")
         return w_unc - hinv_c @ lagrange
 
+    def optimal_active_extension_step(
+        self,
+        alpha: np.ndarray,
+        hard_constraints_c: Optional[np.ndarray] = None,
+        target_exposures_b: Optional[np.ndarray] = None,
+        core_weights: Optional[np.ndarray] = None,
+        overlay_neutral_c: Optional[np.ndarray] = None,
+        risk_aversion: float = 1.0,
+        overlay_target_gross: Optional[float] = None,
+        overlay_max_single_weight: Optional[float] = None,
+    ) -> ActiveExtensionStepResult:
+        """Solve the Woodbury KKT Active-Extension Portfolio ``w* = w_core + w_overlay`` (Lean Theorem 7a).
+
+        Supports two mathematically equivalent KKT parameterizations:
+          1. **Explicit Constraint Targets** (``hard_constraints_c``, ``target_exposures_b``):
+             Solves ``max_w w^T alpha - (gamma / 2) w^T Sigma_r w`` s.t. ``C^T w = b_target``,
+             yielding minimum-variance core ``w_core = Sigma_r^{-1} C (C^T Sigma_r^{-1} C)^{-1} b_target``
+             and zero-exposure active overlay ``w_overlay`` with ``C^T w_overlay = 0`` and
+             ``w_core^T Sigma_r w_overlay = 0``.
+          2. **Black-Litterman Long-Only Core + Orthogonal L/S Overlay** (``core_weights``):
+             Fixes ``w_core`` (e.g. a 100% long-only, zero-short-borrow dynamic-beta market core
+             ``beta_t^* w_mkt``), automatically appends the Black-Litterman implied equilibrium
+             column ``c_BL = Sigma_r w_core`` to ``overlay_neutral_c``, and solves the Woodbury
+             active L/S overlay ``w_overlay`` satisfying BOTH ``C_neutral^T w_overlay = 0`` AND
+             exact covariance orthogonality ``w_core^T Sigma_r w_overlay = 0``!
+
+        Any factors in ``self.loadings`` omitted from ``hard_constraints_c`` / ``overlay_neutral_c``
+        (specifically Stage-2 ``RMT_STAT``) remain inside ``Sigma_r`` as a soft Woodbury
+        quadratic risk penalty rather than hard-eliminating unmodeled fundamental alpha.
+        """
+        if risk_aversion <= 0.0:
+            raise ValueError("risk_aversion (gamma) must be strictly positive.")
+        a = np.asarray(alpha, dtype=np.float64)
+        if a.shape != (self.n_assets,):
+            raise ValueError(f"alpha must have shape ({self.n_assets},), got {a.shape}.")
+
+        z_vec = self.solve_precision(a) / float(risk_aversion)
+
+        if core_weights is not None:
+            w_core = np.asarray(core_weights, dtype=np.float64).copy()
+            if w_core.shape != (self.n_assets,):
+                raise ValueError(f"core_weights must have shape ({self.n_assets},).")
+            c_cols: list[np.ndarray] = []
+            if float(np.linalg.norm(w_core)) > 1e-15:
+                # Black-Litterman implied return column Sigma_r * w_core enforces w_core^T Sigma_r w_overlay == 0
+                c_bl = self.multiply_covariance(w_core)[:, None]
+                c_cols.append(c_bl)
+            if overlay_neutral_c is not None:
+                c_ext = np.asarray(overlay_neutral_c, dtype=np.float64)
+                if c_ext.ndim == 1:
+                    c_ext = c_ext[:, None]
+                if c_ext.shape[0] != self.n_assets:
+                    raise ValueError("overlay_neutral_c row count must match n_assets.")
+                if c_ext.shape[1] > 0:
+                    c_cols.append(c_ext)
+
+            if c_cols:
+                c_raw = np.hstack(c_cols)
+                u_svd, s_svd, _ = np.linalg.svd(c_raw, full_matrices=False)
+                keep = s_svd > (1e-10 * max(1.0, float(np.max(s_svd))))
+                q_mat = u_svd[:, keep] if np.any(keep) else None
+            else:
+                q_mat = None
+
+            if q_mat is not None:
+                u_prec = self.solve_precision(q_mat)
+                schur = q_mat.T @ u_prec
+                schur_reg = 0.5 * (schur + schur.T) + 1e-14 * np.eye(schur.shape[0])
+                w_overlay = z_vec - u_prec @ sla.solve(schur_reg, q_mat.T @ z_vec, assume_a="pos")
+            else:
+                u_prec = None
+                schur_reg = None
+                w_overlay = z_vec.copy()
+        else:
+            q_mat = None
+            u_prec = None
+            schur_reg = None
+            if hard_constraints_c is None:
+                w_core = np.zeros(self.n_assets, dtype=np.float64)
+                w_overlay = z_vec.copy()
+            else:
+                c_in = np.asarray(hard_constraints_c, dtype=np.float64)
+                if c_in.ndim == 1:
+                    c_in = c_in[:, None]
+                if c_in.shape[0] != self.n_assets:
+                    raise ValueError("hard_constraints_c must have shape (N, k).")
+                b_in = (
+                    np.zeros(c_in.shape[1], dtype=np.float64)
+                    if target_exposures_b is None
+                    else np.asarray(target_exposures_b, dtype=np.float64).reshape(-1)
+                )
+                if b_in.shape != (c_in.shape[1],):
+                    raise ValueError("target_exposures_b length must match hard_constraints_c columns.")
+
+                u_svd, s_svd, vt_svd = np.linalg.svd(c_in, full_matrices=False)
+                keep = s_svd > (1e-10 * max(1.0, float(np.max(s_svd))))
+                if not np.any(keep):
+                    w_core = np.zeros(self.n_assets, dtype=np.float64)
+                    w_overlay = z_vec.copy()
+                else:
+                    q_mat = u_svd[:, keep]
+                    b_red = (vt_svd[keep, :] @ b_in) / s_svd[keep]
+                    u_prec = self.solve_precision(q_mat)
+                    schur = q_mat.T @ u_prec
+                    schur_reg = 0.5 * (schur + schur.T) + 1e-14 * np.eye(schur.shape[0])
+                    w_core = u_prec @ sla.solve(schur_reg, b_red, assume_a="pos")
+                    w_overlay = z_vec - u_prec @ sla.solve(schur_reg, q_mat.T @ z_vec, assume_a="pos")
+
+        # Optional gross-leverage scaling & single-name clipping with exact KKT re-projection
+        if overlay_target_gross is not None and overlay_target_gross > 0.0:
+            g_raw = float(np.sum(np.abs(w_overlay)))
+            if g_raw > 1e-14:
+                w_overlay = w_overlay * (float(overlay_target_gross) / g_raw)
+                if overlay_max_single_weight is not None and overlay_max_single_weight > 0.0:
+                    cap_w = float(overlay_max_single_weight)
+                    for _ in range(3):
+                        w_overlay = np.clip(w_overlay, -cap_w, cap_w)
+                        if q_mat is not None and u_prec is not None and schur_reg is not None:
+                            # Minimum-Sigma_r-variance projection back onto Q^T w_overlay = 0!
+                            w_overlay = w_overlay - u_prec @ sla.solve(
+                                schur_reg, q_mat.T @ w_overlay, assume_a="pos"
+                            )
+                    g_post = float(np.sum(np.abs(w_overlay)))
+                    if g_post > 1e-14:
+                        scale_post = min(
+                            float(overlay_target_gross) / g_post,
+                            (cap_w / float(np.max(np.abs(w_overlay))))
+                            if float(np.max(np.abs(w_overlay))) > cap_w
+                            else float(overlay_target_gross) / g_post,
+                        )
+                        w_overlay = w_overlay * scale_post
+            else:
+                w_overlay = np.zeros(self.n_assets, dtype=np.float64)
+
+        w_total = w_core + w_overlay
+        cov_co = float(w_core @ self.multiply_covariance(w_overlay))
+        var_c = self.portfolio_variance(w_core)
+        var_o = self.portfolio_variance(w_overlay)
+        var_t = self.portfolio_variance(w_total)
+
+        return ActiveExtensionStepResult(
+            w_total=w_total,
+            w_core=w_core,
+            w_overlay=w_overlay,
+            core_overlay_covariance=cov_co,
+            var_total=var_t,
+            var_core=var_c,
+            var_overlay=var_o,
+        )
+
     def estimate_cross_sectional_factor_returns(
         self,
         returns_panel: np.ndarray,
@@ -433,11 +601,21 @@ class LinearFactorRiskModel:
         else:
             if mode == "gls":
                 w_b = self.loadings * self.inv_idio_var[:, None]
-                gram = self.loadings.T @ w_b + ridge * np.eye(self.n_factors)
-                proj = sla.solve(gram, w_b.T, assume_a="pos")  # (m, N)
+                gram = self.loadings.T @ w_b
+                scale_g = max(1.0, float(np.trace(gram)) / max(1, self.n_factors))
+                gram = gram + max(ridge, 1e-10 * scale_g) * np.eye(self.n_factors)
+                try:
+                    proj = sla.solve(gram, w_b.T, assume_a="pos")  # (m, N)
+                except sla.LinAlgError:
+                    proj = np.linalg.pinv(gram) @ w_b.T
             else:
-                gram = self.loadings.T @ self.loadings + ridge * np.eye(self.n_factors)
-                proj = sla.solve(gram, self.loadings.T, assume_a="pos")
+                gram = self.loadings.T @ self.loadings
+                scale_g = max(1.0, float(np.trace(gram)) / max(1, self.n_factors))
+                gram = gram + max(ridge, 1e-10 * scale_g) * np.eye(self.n_factors)
+                try:
+                    proj = sla.solve(gram, self.loadings.T, assume_a="pos")
+                except sla.LinAlgError:
+                    proj = np.linalg.pinv(gram) @ self.loadings.T
             f_hat = r2 @ proj.T
             eps_hat = r2 - f_hat @ self.loadings.T
 
@@ -552,6 +730,7 @@ class LinearFactorRiskModel:
 
 
 __all__ = [
+    "ActiveExtensionStepResult",
     "AlphaDecomposition",
     "ExPostAttributionResult",
     "LinearFactorRiskModel",

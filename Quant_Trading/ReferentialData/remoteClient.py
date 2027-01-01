@@ -110,6 +110,20 @@ class RemoteDataClient:
         }
         return self._get_table("/v1/bars", params, fmt=fmt).to_pandas()
 
+    def read_l1_quotes(
+        self,
+        tickers: Optional[list[str]] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        fmt: Optional[str] = None,
+    ) -> pd.DataFrame:
+        params = {
+            "tickers": ",".join(t.strip().upper() for t in tickers if t and str(t).strip()) if tickers else None,
+            "start": start,
+            "end": end,
+        }
+        return self._get_table("/v1/l1-quotes", params, fmt=fmt).to_pandas()
+
     def read_etf_constituents(
         self,
         composite_ticker: Optional[str | list[str]] = None,
@@ -227,6 +241,24 @@ class RemoteDataClient:
             "tickers": ",".join(t.upper() for t in tickers) if tickers else None,
         }
         return self._get_table("/v1/security-master", params, fmt=fmt).to_pandas()
+
+    def read_derived_factor_table(
+        self,
+        model_id: str,
+        table: str,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        tickers: Optional[list[str]] = None,
+        factor_names: Optional[list[str]] = None,
+        fmt: Optional[str] = None,
+    ) -> pd.DataFrame:
+        params = {
+            "start": start,
+            "end": end,
+            "tickers": ",".join(t.strip().upper() for t in tickers if t and str(t).strip()) if tickers else None,
+            "factor_names": ",".join(f.strip() for f in factor_names if f and str(f).strip()) if factor_names else None,
+        }
+        return self._get_table(f"/v1/derived/factors/{model_id}/{table}", params, fmt=fmt).to_pandas()
 
     def export_replay_feather(
         self,

@@ -23,6 +23,9 @@
     6. 2-Week Holding-Horizon Turnover-Penalized Quadratic Portfolio Step
        (Preserving Exact Woodbury Low-Rank + Diagonal Structure) and Exact
        H-Bar Purging Necessity & Sufficiency for Overlapping Forward Labels
+    7. Active-Extension KKT Covariance-Orthogonality (`w* = w_beta + w_perp`
+       with `w_beta' * Sigma_r * w_perp = 0`, Keeping RMT Factors as Soft
+       Covariance Penalty) and Two-Sleeve Fractional-Kelly Log-Growth Optimality
 
   All theorems are proved universally over any linearly ordered field `F`
   (`[Lean.Grind.Field F] [Std.IsLinearOrder F] [Lean.Grind.OrderedRing F]`,
@@ -106,6 +109,12 @@ theorem div_nonneg_of_nonneg_pos {a b : F} (ha : 0 ≤ a) (hb : 0 < b) : 0 ≤ a
   have heq : a / b = a * b⁻¹ := by grind
   rw [heq]
   exact hp
+
+theorem div_mul_cancel_of_pos {a b : F} (hb : 0 < b) : (a / b) * b = a := by
+  grind
+
+theorem mul_div_cancel_of_pos {a b : F} (hb : 0 < b) : b * (a / b) = a := by
+  grind
 
 /-! ### Theorem 1: HRT Note 1 Empirical Null-Space Zero-Risk Trap vs. Factor Model Floor -/
 
@@ -932,6 +941,339 @@ theorem thm6b_2w_horizon_purging_zero_overlap_iff
     ∧ (t_test - t_train < H ↔ 0 < (t_train + H) - t_test) := by
   grind
 
+/-! ### Theorem 7: Active-Extension KKT Covariance-Orthogonality & Fractional-Kelly Growth -/
+
+/-- Factor-model bilinear covariance `x' * Sigma_r * y = (B'x) * sigma_f * (B'y) + x' * Sigma_eps * y`. -/
+def factorPortCov3 (b1 b2 b3 sigma_f v1 v2 v3 x1 x2 x3 y1 y2 y3 : F) : F :=
+  (b1 * x1 + b2 * x2 + b3 * x3) * sigma_f * (b1 * y1 + b2 * y2 + b3 * y3)
+  + (v1 * x1 * y1 + v2 * x2 * y2 + v3 * x3 * y3)
+
+/-- Mean-variance utility `w' * mu - (gamma / 2) * w' * Sigma_r * w` under full factor + RMT covariance. -/
+def activeExtUtility3 (b1 b2 b3 sigma_f v1 v2 v3 gamma m1 m2 m3 w1 w2 w3 : F) : F :=
+  (w1 * m1 + w2 * m2 + w3 * m3)
+  - (gamma / 2) * factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 w1 w2 w3
+
+/--
+  Closed-form Woodbury KKT Active-Extension Solver (`w* = w_beta + w_perp`):
+  Maximizes `w' * mu - (gamma / 2) * w' * Sigma_r * w` subject to `c' * w = beta_target`,
+  returning `(w_beta, w_perp)` where `w_beta` is the minimum-variance target-exposure core
+  and `w_perp` is the zero-exposure active fundamental L/S overlay.
+-/
+def activeExtDecomp3
+    (b1 b2 b3 sigma_f v1 v2 v3 gamma c1 c2 c3 beta_target m1 m2 m3 : F) :
+    (F × F × F) × (F × F × F) :=
+  let (u1, u2, u3) := woodburySolve3 b1 b2 b3 sigma_f v1 v2 v3 c1 c2 c3
+  let (z1, z2, z3) := woodburySolve3 b1 b2 b3 sigma_f v1 v2 v3 m1 m2 m3
+  let sc := c1 * u1 + c2 * u2 + c3 * u3
+  let k_b := beta_target / sc
+  let k_p := (c1 * z1 + c2 * z2 + c3 * z3) / sc
+  let wb1 := k_b * u1
+  let wb2 := k_b * u2
+  let wb3 := k_b * u3
+  let wp1 := (z1 - k_p * u1) / gamma
+  let wp2 := (z2 - k_p * u2) / gamma
+  let wp3 := (z3 - k_p * u3) / gamma
+  ((wb1, wb2, wb3), (wp1, wp2, wp3))
+
+/--
+  Theorem 7a (Active-Extension KKT Covariance-Orthogonality & Global Optimality):
+  Let `Sigma_r = B * sigma_f * B' + diag(v1, v2, v3)` (`sigma_f > 0`, `v_i > 0`, including soft
+  Stage-2 RMT risk), risk aversion `gamma > 0`, non-zero exposure vector `c ≠ 0` (e.g. market
+  beta), and target exposure `beta_target` (e.g. dynamic beta lean `beta_t^*`).
+  Decomposing `(w_beta, w_perp) := activeExtDecomp3 ...` and `w* := w_beta + w_perp`:
+  1. **Exact Target Exposure & Overlay Neutrality**: `c' * w_beta = beta_target`,
+     `c' * w_perp = 0`, and `c' * w* = beta_target`.
+  2. **Exact `Sigma_r`-Orthogonality & Pythagorean Risk**:
+     `w_beta' * Sigma_r * w_perp = 0` and `Var(w*) = Var(w_beta) + Var(w_perp)`.
+  3. **Global Constrained KKT Optimality**: For EVERY portfolio `w` satisfying
+     `c' * w = beta_target`,
+     `U(w*) - U(w) = (gamma / 2) * (w - w*)' * Sigma_r * (w - w*) ≥ 0`,
+     hence `U(w) ≤ U(w*)`.
+-/
+theorem thm7a_active_extension_kkt_cov_orthogonality
+    (b1 b2 b3 sigma_f v1 v2 v3 gamma c1 c2 c3 beta_target m1 m2 m3 w1 w2 w3 : F)
+    (hsf : 0 < sigma_f) (hv1 : 0 < v1) (hv2 : 0 < v2) (hv3 : 0 < v3)
+    (hgamma : 0 < gamma)
+    (hc_nz : c1 ≠ 0 ∨ c2 ≠ 0 ∨ c3 ≠ 0)
+    (h_feas : c1 * w1 + c2 * w2 + c3 * w3 = beta_target) :
+    let ((wb1, wb2, wb3), (wp1, wp2, wp3)) :=
+      activeExtDecomp3 b1 b2 b3 sigma_f v1 v2 v3 gamma c1 c2 c3 beta_target m1 m2 m3
+    let ws1 := wb1 + wp1; let ws2 := wb2 + wp2; let ws3 := wb3 + wp3
+    (c1 * wb1 + c2 * wb2 + c3 * wb3 = beta_target)
+    ∧ (c1 * wp1 + c2 * wp2 + c3 * wp3 = 0)
+    ∧ (c1 * ws1 + c2 * ws2 + c3 * ws3 = beta_target)
+    ∧ (factorPortCov3 b1 b2 b3 sigma_f v1 v2 v3 wb1 wb2 wb3 wp1 wp2 wp3 = 0)
+    ∧ (factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 ws1 ws2 ws3 =
+        factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 wb1 wb2 wb3
+        + factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 wp1 wp2 wp3)
+    ∧ (activeExtUtility3 b1 b2 b3 sigma_f v1 v2 v3 gamma m1 m2 m3 ws1 ws2 ws3
+        - activeExtUtility3 b1 b2 b3 sigma_f v1 v2 v3 gamma m1 m2 m3 w1 w2 w3 =
+        (gamma / 2) * factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 (w1 - ws1) (w2 - ws2) (w3 - ws3))
+    ∧ (activeExtUtility3 b1 b2 b3 sigma_f v1 v2 v3 gamma m1 m2 m3 w1 w2 w3 ≤
+        activeExtUtility3 b1 b2 b3 sigma_f v1 v2 v3 gamma m1 m2 m3 ws1 ws2 ws3) := by
+  have h_su := thm2a_woodbury_precision_exact_inverse b1 b2 b3 sigma_f v1 v2 v3 c1 c2 c3 hsf hv1 hv2 hv3
+  have h_sz := thm2a_woodbury_precision_exact_inverse b1 b2 b3 sigma_f v1 v2 v3 m1 m2 m3 hsf hv1 hv2 hv3
+  dsimp [activeExtDecomp3]
+  rcases hu : woodburySolve3 b1 b2 b3 sigma_f v1 v2 v3 c1 c2 c3 with ⟨u1, u2, u3⟩
+  rcases hz : woodburySolve3 b1 b2 b3 sigma_f v1 v2 v3 m1 m2 m3 with ⟨z1, z2, z3⟩
+  rw [hu] at h_su
+  rw [hz] at h_sz
+  dsimp [factorCovMul3] at h_su h_sz
+  dsimp
+  have hu1 : b1 * sigma_f * (b1 * u1 + b2 * u2 + b3 * u3) + v1 * u1 = c1 := by grind
+  have hu2 : b2 * sigma_f * (b1 * u1 + b2 * u2 + b3 * u3) + v2 * u2 = c2 := by grind
+  have hu3 : b3 * sigma_f * (b1 * u1 + b2 * u2 + b3 * u3) + v3 * u3 = c3 := by grind
+  have hz1 : b1 * sigma_f * (b1 * z1 + b2 * z2 + b3 * z3) + v1 * z1 = m1 := by grind
+  have hz2 : b2 * sigma_f * (b1 * z1 + b2 * z2 + b3 * z3) + v2 * z2 = m2 := by grind
+  have hz3 : b3 * sigma_f * (b1 * z1 + b2 * z2 + b3 * z3) + v3 * z3 = m3 := by grind
+  clear hu hz h_su h_sz
+  have hu_nz : u1 ≠ 0 ∨ u2 ≠ 0 ∨ u3 ≠ 0 := by
+    by_cases h1 : u1 = 0
+    · by_cases h2 : u2 = 0
+      · by_cases h3 : u3 = 0
+        · exfalso
+          cases hc_nz with
+          | inl hc1 => apply hc1; grind
+          | inr hc23 =>
+            cases hc23 with
+            | inl hc2 => apply hc2; grind
+            | inr hc3 => apply hc3; grind
+        · exact Or.inr (Or.inr h3)
+      · exact Or.inr (Or.inl h2)
+    · exact Or.inl h1
+  have h_sc_eq :
+      c1 * u1 + c2 * u2 + c3 * u3 =
+      ((b1 * u1 + b2 * u2 + b3 * u3) * (b1 * u1 + b2 * u2 + b3 * u3)) * sigma_f
+      + (v1 * (u1 * u1) + v2 * (u2 * u2) + v3 * (u3 * u3)) := by
+    grind
+  have h_sc_pos : 0 < c1 * u1 + c2 * u2 + c3 * u3 := by
+    have h_f_nn : 0 ≤ ((b1 * u1 + b2 * u2 + b3 * u3) * (b1 * u1 + b2 * u2 + b3 * u3)) * sigma_f :=
+      mul_nonneg_of_nonneg (sq_nonneg _) (by grind)
+    have hv1_nn : 0 ≤ v1 * (u1 * u1) := mul_nonneg_of_nonneg (by grind) (sq_nonneg _)
+    have hv2_nn : 0 ≤ v2 * (u2 * u2) := mul_nonneg_of_nonneg (by grind) (sq_nonneg _)
+    have hv3_nn : 0 ≤ v3 * (u3 * u3) := mul_nonneg_of_nonneg (by grind) (sq_nonneg _)
+    have h_id_pos : 0 < v1 * (u1 * u1) + v2 * (u2 * u2) + v3 * (u3 * u3) := by
+      cases hu_nz with
+      | inl h1 =>
+        have hp : 0 < v1 * (u1 * u1) := mul_pos_of_pos hv1 (sq_pos_of_ne_zero h1)
+        grind
+      | inr h23 =>
+        cases h23 with
+        | inl h2 =>
+          have hp : 0 < v2 * (u2 * u2) := mul_pos_of_pos hv2 (sq_pos_of_ne_zero h2)
+          grind
+        | inr h3 =>
+          have hp : 0 < v3 * (u3 * u3) := mul_pos_of_pos hv3 (sq_pos_of_ne_zero h3)
+          grind
+    grind
+  clear h_sc_eq hu_nz
+  have h01 : (0 : F) < 1 := OrderedRing.zero_lt_one
+  have h2_pos : (0 : F) < 2 := by grind
+  have hg2_pos : 0 < gamma / 2 := div_pos_of_pos hgamma h2_pos
+  generalize hsc_def : c1 * u1 + c2 * u2 + c3 * u3 = sc
+  rw [hsc_def] at h_sc_pos
+  generalize hkb_def : beta_target / sc = kb
+  generalize hkp_def : (c1 * z1 + c2 * z2 + c3 * z3) / sc = kp
+  have hkb_mul : kb * sc = beta_target := by
+    rw [← hkb_def]
+    exact div_mul_cancel_of_pos h_sc_pos
+  have hkp_mul : kp * sc = c1 * z1 + c2 * z2 + c3 * z3 := by
+    rw [← hkp_def]
+    exact div_mul_cancel_of_pos h_sc_pos
+  clear hkb_def hkp_def
+  generalize hwb1 : kb * u1 = wb1
+  generalize hwb2 : kb * u2 = wb2
+  generalize hwb3 : kb * u3 = wb3
+  generalize hwp1 : (z1 - kp * u1) / gamma = wp1
+  generalize hwp2 : (z2 - kp * u2) / gamma = wp2
+  generalize hwp3 : (z3 - kp * u3) / gamma = wp3
+  have hwp1_g : gamma * wp1 = z1 - kp * u1 := by
+    rw [← hwp1]
+    exact mul_div_cancel_of_pos hgamma
+  have hwp2_g : gamma * wp2 = z2 - kp * u2 := by
+    rw [← hwp2]
+    exact mul_div_cancel_of_pos hgamma
+  have hwp3_g : gamma * wp3 = z3 - kp * u3 := by
+    rw [← hwp3]
+    exact mul_div_cancel_of_pos hgamma
+  clear hwp1 hwp2 hwp3
+  have h_cwb : c1 * wb1 + c2 * wb2 + c3 * wb3 = beta_target := by
+    calc c1 * wb1 + c2 * wb2 + c3 * wb3
+      _ = kb * (c1 * u1 + c2 * u2 + c3 * u3) := by rw [← hwb1, ← hwb2, ← hwb3]; grind
+      _ = kb * sc := by rw [hsc_def]
+      _ = beta_target := hkb_mul
+  have h_cwp : c1 * wp1 + c2 * wp2 + c3 * wp3 = 0 := by
+    have h_g_cwp : gamma * (c1 * wp1 + c2 * wp2 + c3 * wp3) = 0 := by
+      calc gamma * (c1 * wp1 + c2 * wp2 + c3 * wp3)
+        _ = c1 * (gamma * wp1) + c2 * (gamma * wp2) + c3 * (gamma * wp3) := by grind
+        _ = (c1 * z1 + c2 * z2 + c3 * z3) - kp * (c1 * u1 + c2 * u2 + c3 * u3) := by
+            rw [hwp1_g, hwp2_g, hwp3_g]; grind
+        _ = (c1 * z1 + c2 * z2 + c3 * z3) - kp * sc := by rw [hsc_def]
+        _ = 0 := by rw [hkp_mul]; grind
+    by_cases h_nz : c1 * wp1 + c2 * wp2 + c3 * wp3 = 0
+    · exact h_nz
+    · exfalso
+      by_cases h_gt : 0 < c1 * wp1 + c2 * wp2 + c3 * wp3
+      · have hp : 0 < gamma * (c1 * wp1 + c2 * wp2 + c3 * wp3) := mul_pos_of_pos hgamma h_gt
+        grind
+      · have h_lt : 0 < -(c1 * wp1 + c2 * wp2 + c3 * wp3) := by grind
+        have hp : 0 < gamma * (-(c1 * wp1 + c2 * wp2 + c3 * wp3)) := mul_pos_of_pos hgamma h_lt
+        have heq : gamma * (-(c1 * wp1 + c2 * wp2 + c3 * wp3)) = 0 := by
+          calc gamma * (-(c1 * wp1 + c2 * wp2 + c3 * wp3))
+            _ = -(gamma * (c1 * wp1 + c2 * wp2 + c3 * wp3)) := by grind
+            _ = 0 := by rw [h_g_cwp]; grind
+        grind
+  have h_cws : c1 * (wb1 + wp1) + c2 * (wb2 + wp2) + c3 * (wb3 + wp3) = beta_target := by
+    calc c1 * (wb1 + wp1) + c2 * (wb2 + wp2) + c3 * (wb3 + wp3)
+      _ = (c1 * wb1 + c2 * wb2 + c3 * wb3) + (c1 * wp1 + c2 * wp2 + c3 * wp3) := by grind
+      _ = beta_target + 0 := by rw [h_cwb, h_cwp]
+      _ = beta_target := by grind
+  -- Sigma_r * w_beta = kb * c, hence w_beta' * Sigma_r * w_perp = kb * (c' * w_perp) = 0!
+  have h_swb1 : b1 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v1 * wb1 = kb * c1 := by
+    rw [← hwb1, ← hwb2, ← hwb3, ← hu1]; grind
+  have h_swb2 : b2 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v2 * wb2 = kb * c2 := by
+    rw [← hwb1, ← hwb2, ← hwb3, ← hu2]; grind
+  have h_swb3 : b3 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v3 * wb3 = kb * c3 := by
+    rw [← hwb1, ← hwb2, ← hwb3, ← hu3]; grind
+  have h_orth : factorPortCov3 b1 b2 b3 sigma_f v1 v2 v3 wb1 wb2 wb3 wp1 wp2 wp3 = 0 := by
+    dsimp [factorPortCov3]
+    calc (b1 * wb1 + b2 * wb2 + b3 * wb3) * sigma_f * (b1 * wp1 + b2 * wp2 + b3 * wp3)
+           + (v1 * wb1 * wp1 + v2 * wb2 * wp2 + v3 * wb3 * wp3)
+      _ = wp1 * (b1 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v1 * wb1)
+        + wp2 * (b2 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v2 * wb2)
+        + wp3 * (b3 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v3 * wb3) := by grind
+      _ = wp1 * (kb * c1) + wp2 * (kb * c2) + wp3 * (kb * c3) := by rw [h_swb1, h_swb2, h_swb3]
+      _ = kb * (c1 * wp1 + c2 * wp2 + c3 * wp3) := by grind
+      _ = kb * 0 := by rw [h_cwp]
+      _ = 0 := by grind
+  -- First-order KKT stationarity: gamma * Sigma_r * (wb + wp) = m + (gamma * kb - kp) * c
+  have h_kkt1 :
+      gamma * (b1 * sigma_f * (b1 * (wb1 + wp1) + b2 * (wb2 + wp2) + b3 * (wb3 + wp3)) + v1 * (wb1 + wp1)) =
+      m1 + (gamma * kb - kp) * c1 := by
+    calc gamma * (b1 * sigma_f * (b1 * (wb1 + wp1) + b2 * (wb2 + wp2) + b3 * (wb3 + wp3)) + v1 * (wb1 + wp1))
+      _ = gamma * (b1 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v1 * wb1)
+        + (b1 * sigma_f * (b1 * (gamma * wp1) + b2 * (gamma * wp2) + b3 * (gamma * wp3)) + v1 * (gamma * wp1)) := by grind
+      _ = gamma * (kb * c1)
+        + (b1 * sigma_f * (b1 * (z1 - kp * u1) + b2 * (z2 - kp * u2) + b3 * (z3 - kp * u3)) + v1 * (z1 - kp * u1)) := by
+          rw [h_swb1, hwp1_g, hwp2_g, hwp3_g]
+      _ = gamma * (kb * c1)
+        + (b1 * sigma_f * (b1 * z1 + b2 * z2 + b3 * z3) + v1 * z1)
+        - kp * (b1 * sigma_f * (b1 * u1 + b2 * u2 + b3 * u3) + v1 * u1) := by grind
+      _ = gamma * (kb * c1) + m1 - kp * c1 := by rw [hz1, hu1]
+      _ = m1 + (gamma * kb - kp) * c1 := by grind
+  have h_kkt2 :
+      gamma * (b2 * sigma_f * (b1 * (wb1 + wp1) + b2 * (wb2 + wp2) + b3 * (wb3 + wp3)) + v2 * (wb2 + wp2)) =
+      m2 + (gamma * kb - kp) * c2 := by
+    calc gamma * (b2 * sigma_f * (b1 * (wb1 + wp1) + b2 * (wb2 + wp2) + b3 * (wb3 + wp3)) + v2 * (wb2 + wp2))
+      _ = gamma * (b2 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v2 * wb2)
+        + (b2 * sigma_f * (b1 * (gamma * wp1) + b2 * (gamma * wp2) + b3 * (gamma * wp3)) + v2 * (gamma * wp2)) := by grind
+      _ = gamma * (kb * c2)
+        + (b2 * sigma_f * (b1 * (z1 - kp * u1) + b2 * (z2 - kp * u2) + b3 * (z3 - kp * u3)) + v2 * (z2 - kp * u2)) := by
+          rw [h_swb2, hwp1_g, hwp2_g, hwp3_g]
+      _ = gamma * (kb * c2)
+        + (b2 * sigma_f * (b1 * z1 + b2 * z2 + b3 * z3) + v2 * z2)
+        - kp * (b2 * sigma_f * (b1 * u1 + b2 * u2 + b3 * u3) + v2 * u2) := by grind
+      _ = gamma * (kb * c2) + m2 - kp * c2 := by rw [hz2, hu2]
+      _ = m2 + (gamma * kb - kp) * c2 := by grind
+  have h_kkt3 :
+      gamma * (b3 * sigma_f * (b1 * (wb1 + wp1) + b2 * (wb2 + wp2) + b3 * (wb3 + wp3)) + v3 * (wb3 + wp3)) =
+      m3 + (gamma * kb - kp) * c3 := by
+    calc gamma * (b3 * sigma_f * (b1 * (wb1 + wp1) + b2 * (wb2 + wp2) + b3 * (wb3 + wp3)) + v3 * (wb3 + wp3))
+      _ = gamma * (b3 * sigma_f * (b1 * wb1 + b2 * wb2 + b3 * wb3) + v3 * wb3)
+        + (b3 * sigma_f * (b1 * (gamma * wp1) + b2 * (gamma * wp2) + b3 * (gamma * wp3)) + v3 * (gamma * wp3)) := by grind
+      _ = gamma * (kb * c3)
+        + (b3 * sigma_f * (b1 * (z1 - kp * u1) + b2 * (z2 - kp * u2) + b3 * (z3 - kp * u3)) + v3 * (z3 - kp * u3)) := by
+          rw [h_swb3, hwp1_g, hwp2_g, hwp3_g]
+      _ = gamma * (kb * c3)
+        + (b3 * sigma_f * (b1 * z1 + b2 * z2 + b3 * z3) + v3 * z3)
+        - kp * (b3 * sigma_f * (b1 * u1 + b2 * u2 + b3 * u3) + v3 * u3) := by grind
+      _ = gamma * (kb * c3) + m3 - kp * c3 := by rw [hz3, hu3]
+      _ = m3 + (gamma * kb - kp) * c3 := by grind
+  clear hu1 hu2 hu3 hz1 hz2 hz3 hwb1 hwb2 hwb3 hwp1_g hwp2_g hwp3_g hsc_def hkb_mul hkp_mul
+  have h_pyth :
+      factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 (wb1 + wp1) (wb2 + wp2) (wb3 + wp3) =
+      factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 wb1 wb2 wb3
+      + factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 wp1 wp2 wp3 := by
+    dsimp [factorPortVar3]
+    dsimp [factorPortCov3] at h_orth
+    grind
+  generalize hws1 : wb1 + wp1 = ws1
+  generalize hws2 : wb2 + wp2 = ws2
+  generalize hws3 : wb3 + wp3 = ws3
+  rw [hws1, hws2, hws3] at h_cws h_kkt1 h_kkt2 h_kkt3 h_pyth
+  clear hws1 hws2 hws3 h_swb1 h_swb2 h_swb3
+  have h_quad :
+      activeExtUtility3 b1 b2 b3 sigma_f v1 v2 v3 gamma m1 m2 m3 ws1 ws2 ws3
+      - activeExtUtility3 b1 b2 b3 sigma_f v1 v2 v3 gamma m1 m2 m3 w1 w2 w3 =
+      (gamma / 2) * factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 (w1 - ws1) (w2 - ws2) (w3 - ws3) := by
+    dsimp [activeExtUtility3, factorPortVar3]
+    grind
+  have h_diff_var_nn :
+      0 ≤ factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 (w1 - ws1) (w2 - ws2) (w3 - ws3) := by
+    dsimp [factorPortVar3]
+    have hf : 0 ≤ ((b1 * (w1 - ws1) + b2 * (w2 - ws2) + b3 * (w3 - ws3))
+        * (b1 * (w1 - ws1) + b2 * (w2 - ws2) + b3 * (w3 - ws3))) * sigma_f :=
+      mul_nonneg_of_nonneg (sq_nonneg _) (by grind)
+    have h1 : 0 ≤ v1 * ((w1 - ws1) * (w1 - ws1)) := mul_nonneg_of_nonneg (by grind) (sq_nonneg _)
+    have h2 : 0 ≤ v2 * ((w2 - ws2) * (w2 - ws2)) := mul_nonneg_of_nonneg (by grind) (sq_nonneg _)
+    have h3 : 0 ≤ v3 * ((w3 - ws3) * (w3 - ws3)) := mul_nonneg_of_nonneg (by grind) (sq_nonneg _)
+    grind
+  have h_gap_nn :
+      0 ≤ (gamma / 2) * factorPortVar3 b1 b2 b3 sigma_f v1 v2 v3 (w1 - ws1) (w2 - ws2) (w3 - ws3) :=
+    mul_nonneg_of_nonneg (by grind) h_diff_var_nn
+  refine ⟨h_cwb, h_cwp, h_cws, h_orth, h_pyth, h_quad, by grind⟩
+
+/-- Second-order Itô / continuous-time geometric log-growth rate of two `Sigma_r`-orthogonal sleeves. -/
+def orthoKellyLogGrowth (rf sr_beta sr_perp k_beta k_perp : F) : F :=
+  rf + (k_beta * (sr_beta * sr_beta) + k_perp * (sr_perp * sr_perp))
+     - (1 / 2) * ((k_beta * k_beta) * (sr_beta * sr_beta) + (k_perp * k_perp) * (sr_perp * sr_perp))
+
+/--
+  Theorem 7b (Two-Sleeve Fractional-Kelly Log-Growth Optimality & Half-Kelly `3/4` Capture):
+  Because `w_beta' * Sigma_r * w_perp = 0` (Theorem 7a), the Dynamic Beta Core (`sr_beta`)
+  and Zero-Beta Fundamental L/S Overlay (`sr_perp`) compound additively without cross-variance drag:
+  1. **Unique Unconstrained Growth Maximum at `(k_beta, k_perp) = (1, 1)`**:
+     `g(1, 1) - g(k_beta, k_perp) = (1/2)*(k_beta - 1)^2 * sr_beta^2 + (1/2)*(k_perp - 1)^2 * sr_perp^2 ≥ 0`.
+  2. **Strictly Additive Growth Boost for Any `kappa ∈ (0, 2)`**:
+     Whenever `sr_beta ≠ 0` and `sr_perp ≠ 0`, combining both sleeves strictly dominates
+     both pure Dynamic Beta (`k_perp = 0`) and pure Market-Neutral L/S (`k_beta = 0`).
+  3. **Half-Kelly `3/4` Efficiency**: Setting `(k_beta, k_perp) = (1/2, 1/2)` captures exact
+     `3/4` of the full-Kelly excess geometric growth rate at `1/4` of full-Kelly variance.
+-/
+theorem thm7b_fractional_kelly_orthogonal_log_growth
+    (rf sr_beta sr_perp k_beta k_perp kappa : F)
+    (hsr_b : sr_beta ≠ 0) (hsr_p : sr_perp ≠ 0)
+    (hk_low : 0 < kappa) (hk_high : kappa < 2) :
+    (orthoKellyLogGrowth rf sr_beta sr_perp 1 1
+      - orthoKellyLogGrowth rf sr_beta sr_perp k_beta k_perp =
+      (1 / 2) * ((k_beta - 1) * (k_beta - 1)) * (sr_beta * sr_beta)
+      + (1 / 2) * ((k_perp - 1) * (k_perp - 1)) * (sr_perp * sr_perp))
+    ∧ (orthoKellyLogGrowth rf sr_beta sr_perp k_beta k_perp ≤
+        orthoKellyLogGrowth rf sr_beta sr_perp 1 1)
+    ∧ (orthoKellyLogGrowth rf sr_beta sr_perp kappa 0 <
+        orthoKellyLogGrowth rf sr_beta sr_perp kappa kappa)
+    ∧ (orthoKellyLogGrowth rf sr_beta sr_perp 0 kappa <
+        orthoKellyLogGrowth rf sr_beta sr_perp kappa kappa)
+    ∧ (orthoKellyLogGrowth rf sr_beta sr_perp (1 / 2) (1 / 2) - rf =
+        (3 / 4) * (orthoKellyLogGrowth rf sr_beta sr_perp 1 1 - rf)) := by
+  dsimp [orthoKellyLogGrowth]
+  have h01 : (0 : F) < 1 := OrderedRing.zero_lt_one
+  have h2_pos : (0 : F) < 2 := by grind
+  have hhalf_pos : (0 : F) < 1 / 2 := div_pos_of_pos h01 h2_pos
+  have h_srb_pos : 0 < sr_beta * sr_beta := sq_pos_of_ne_zero hsr_b
+  have h_srp_pos : 0 < sr_perp * sr_perp := sq_pos_of_ne_zero hsr_p
+  have h_t1_nn : 0 ≤ ((1 / 2) * ((k_beta - 1) * (k_beta - 1))) * (sr_beta * sr_beta) :=
+    mul_nonneg_of_nonneg (mul_nonneg_of_nonneg (by grind) (sq_nonneg _)) (by grind)
+  have h_t2_nn : 0 ≤ ((1 / 2) * ((k_perp - 1) * (k_perp - 1))) * (sr_perp * sr_perp) :=
+    mul_nonneg_of_nonneg (mul_nonneg_of_nonneg (by grind) (sq_nonneg _)) (by grind)
+  have hk_fac_pos : 0 < kappa * (2 - kappa) := mul_pos_of_pos hk_low (by grind)
+  have hk_half_pos : 0 < (1 / 2) * (kappa * (2 - kappa)) := mul_pos_of_pos hhalf_pos hk_fac_pos
+  have h_boost_p : 0 < ((1 / 2) * (kappa * (2 - kappa))) * (sr_perp * sr_perp) :=
+    mul_pos_of_pos hk_half_pos h_srp_pos
+  have h_boost_b : 0 < ((1 / 2) * (kappa * (2 - kappa))) * (sr_beta * sr_beta) :=
+    mul_pos_of_pos hk_half_pos h_srb_pos
+  refine ⟨by grind, by grind, by grind, by grind, by grind⟩
+
 end OrderedFieldInfra
 
 /-! ### Section 7: Concrete `Rat` Desk Witnesses (Proving Non-Vacuity of Hypotheses) -/
@@ -1024,6 +1366,29 @@ theorem witness_rmt_non_trivial_rotation_factor_bridge :
     (by grind) (by grind)
   exact ⟨by grind, by grind, h.2.1⟩
 
+/--
+  Witness 5 (Personal-Account Active Extension `w* = w_beta + w_perp` & Half-Kelly Boost):
+  3-asset market (`B = (1, 1, 1)`, `sigma_f = 1`, `v = (1, 2, 2)`, `gamma = 1`) with target
+  dynamic market beta `beta_target = 4/5` (`0.80`) on `c = (1, 1, 1)` and expected excess
+  returns `m = (3/10, 1/10, -1/10)`:
+  - `w_beta` attains exact `4/5` beta while `w_perp` has exact `0` beta and exact `0`
+    `Sigma_r`-covariance with `w_beta`.
+  - Under Half-Kelly (`kappa = 1/2`) with `sr_beta = 3/5` (`0.60`) and `sr_perp = 6/5` (`1.20`),
+    pure beta excess log-growth is `27/200` (`13.5%`), pure market-neutral L/S is `108/200`
+    (`54.0%`), and the combined active extension compounds at `135/200` (`67.5%`).
+-/
+theorem witness_active_extension_beta_plus_ls_boost :
+    let ((wb1, wb2, wb3), (wp1, wp2, wp3)) :=
+      activeExtDecomp3 (1 : Rat) 1 1 1 1 2 2 1 1 1 1 (4 / 5) (3 / 10) (1 / 10) (-1 / 10)
+    (wb1 + wb2 + wb3 = (4 / 5 : Rat))
+    ∧ (wp1 + wp2 + wp3 = (0 : Rat))
+    ∧ (factorPortCov3 (1 : Rat) 1 1 1 1 2 2 wb1 wb2 wb3 wp1 wp2 wp3 = 0)
+    ∧ (orthoKellyLogGrowth (1 / 25 : Rat) (3 / 5) (6 / 5) (1 / 2) 0 - (1 / 25) = 27 / 200)
+    ∧ (orthoKellyLogGrowth (1 / 25 : Rat) (3 / 5) (6 / 5) 0 (1 / 2) - (1 / 25) = 108 / 200)
+    ∧ (orthoKellyLogGrowth (1 / 25 : Rat) (3 / 5) (6 / 5) (1 / 2) (1 / 2) - (1 / 25) = 135 / 200) := by
+  dsimp [activeExtDecomp3, woodburySolve3, factorPortCov3, orthoKellyLogGrowth]
+  grind
+
 end LinearFactorRMTBlueprint
 
 -- Axiom Hygiene Audit: Confirm zero `sorryAx` and zero custom axioms
@@ -1042,4 +1407,6 @@ end LinearFactorRMTBlueprint
 #print axioms LinearFactorRMTBlueprint.thm5d_rmt_unit_diag_normalization_factor_bridge
 #print axioms LinearFactorRMTBlueprint.thm6a_turnover_penalized_2w_woodbury_optimality
 #print axioms LinearFactorRMTBlueprint.thm6b_2w_horizon_purging_zero_overlap_iff
+#print axioms LinearFactorRMTBlueprint.thm7a_active_extension_kkt_cov_orthogonality
+#print axioms LinearFactorRMTBlueprint.thm7b_fractional_kelly_orthogonal_log_growth
 
